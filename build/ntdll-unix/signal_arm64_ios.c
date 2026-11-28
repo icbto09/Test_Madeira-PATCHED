@@ -19500,12 +19500,103 @@ static void gu_print( uint64_t gsp, uint64_t gtop, uint64_t img, uint64_t img_hi
     fprintf( stderr, "[guest-unwind] no consistent chain (%d candidates)\n", tries );
 }
 
+/* madeira code-grep (PRAGMATA, 2026-11-28): find code by its bytes. The lookup at
+ * exe+0x4fdab80 hashes its key with a fixed sequence (imul by 0x109 between shifts of
+ * 21, 24, 14, 28 and 31); on Madeira's D3D12 its table holds 4 entries when the render
+ * thread first looks something up, on vkd3d-proton none, and the code that fills it is
+ * not known. The insert for the same table hashes the same way, so search for it.
+ * env.MADEIRA_CODE_GREP = hex byte patterns, "??" a wildcard byte, spaces optional,
+ * comma-separated (up to 8, 64 bytes each). The main image's executable sections are
+ * scanned once with the xref scan; each hit prints as
+ * `[code-grep] #N pattern P at <addr> func <start>-<end>` and the function's code as
+ * `[grep-code]` lines (the whole function when it is at most 4 KB, else 512 bytes
+ * before the hit and 256 after). 96 hits at most. Reads only. */
+enum { GREP_MAXP = 8, GREP_MAXL = 64, GREP_MAXH = 96 };
+
+static int grep_hex( char c )
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void ios_code_grep( uint64_t img, const unsigned char *hdr, uint32_t pe, unsigned optsz, int nsec,
+                           uint32_t pd_rva, uint32_t pd_size, unsigned char *buf, const char *e )
+{
+    unsigned char pat[GREP_MAXP][GREP_MAXL], msk[GREP_MAXP][GREP_MAXL];
+    int plen[GREP_MAXP], np = 0, sec, hits = 0;
+
+    while (*e && np < GREP_MAXP)
+    {
+        int n = 0;
+        while (*e && *e != ',')
+        {
+            if (*e == ' ') { e++; continue; }
+            if (e[0] == '?' && e[1] == '?') { if (n < GREP_MAXL) { pat[np][n] = 0; msk[np][n] = 0; n++; } e += 2; continue; }
+            if (grep_hex( e[0] ) >= 0 && grep_hex( e[1] ) >= 0)
+            {
+                char two[3] = { e[0], e[1], 0 };
+                if (n < GREP_MAXL) { pat[np][n] = (unsigned char)strtoul( two, NULL, 16 ); msk[np][n] = 0xff; n++; }
+                e += 2;
+                continue;
+            }
+            e++;
+        }
+        if (*e == ',') e++;
+        if (n) plen[np++] = n;
+    }
+    fprintf( stderr, "[code-grep] %d pattern(s) over image %p\n", np, (void *)img );
+    for (sec = 0; sec < nsec && np && hits < GREP_MAXH; sec++)
+    {
+        const unsigned char *sh = hdr + pe + 24 + optsz + sec * 40;
+        uint32_t vsz, va, ch;
+        uint64_t off;
+        if ((size_t)(sh + 40 - hdr) > 4096) break;
+        vsz = *(const uint32_t *)(sh + 8); va = *(const uint32_t *)(sh + 12); ch = *(const uint32_t *)(sh + 36);
+        if (!vsz || !(ch & 0x20000000u)) continue;
+        for (off = 0; off < vsz && hits < GREP_MAXH; off += XREF_CHUNK)
+        {
+            uint64_t base = img + va + off, n = vsz - off, i;
+            if (n > XREF_CHUNK + XREF_OVER) n = XREF_CHUNK + XREF_OVER;
+            if (!xref_read( base, buf, n )) continue;
+            for (i = 0; i < n && i < XREF_CHUNK && hits < GREP_MAXH; i++)
+            {
+                int p;
+                for (p = 0; p < np; p++)
+                {
+                    int k;
+                    uint64_t fs = 0, fe = 0;
+                    if (i + plen[p] > n) continue;
+                    for (k = 0; k < plen[p]; k++) if ((buf[i + k] & msk[p][k]) != pat[p][k]) break;
+                    if (k < plen[p]) continue;
+                    hits++;
+                    if (xref_func_of( img, pd_rva, pd_size, base + i, &fs, &fe ) && fe > fs && fe - fs <= 4096)
+                    {
+                        fprintf( stderr, "[code-grep] #%d pattern %d at %p func %p-%p\n", hits, p,
+                                 (void *)(base + i), (void *)fs, (void *)fe );
+                        xref_print_bytes( "[grep-code]", fs & ~31ull, ((fe - (fs & ~31ull)) + 31) & ~31ull );
+                    }
+                    else
+                    {
+                        fprintf( stderr, "[code-grep] #%d pattern %d at %p func %p-%p (large: 512 before, 256 after)\n",
+                                 hits, p, (void *)(base + i), (void *)fs, (void *)fe );
+                        xref_print_bytes( "[grep-code]", (base + i - 512) & ~31ull, 512 + 256 + 32 );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    fprintf( stderr, "[code-grep] done: %d hit(s)%s\n", hits, hits >= GREP_MAXH ? " (stopped at 96)" : "" );
+}
+
 static void ios_xref_scan_once( void )
 {
     static int done;
     uint64_t rlo[XREF_MAXR], rhi[XREF_MAXR], img;
     int nr = 0, nsec, level, chain = 0, printed = 0;
-    const char *e, *q;
+    const char *e, *q, *g;
     unsigned char hdr[4096];
     unsigned char *buf;
     struct xref_hit *hit;
@@ -19515,7 +19606,8 @@ static void ios_xref_scan_once( void )
     if (done) return;
     e = getenv( "MADEIRA_XREF_SCAN" );
     q = getenv( "MADEIRA_DUMP_GUEST" );
-    if ((!e || !*e) && (!q || !*q)) { done = 1; return; }
+    g = getenv( "MADEIRA_CODE_GREP" );
+    if ((!e || !*e) && (!q || !*q) && (!g || !*g)) { done = 1; return; }
     img = 0x140000000ull;
     { const char *im = getenv( "MADEIRA_XREF_IMAGE" ); if (im && *im) img = (uint64_t)strtoull( im, NULL, 16 ); }
     { const char *c = getenv( "MADEIRA_XREF_CHAIN" ); if (c && *c) chain = atoi( c ); if (chain < 0) chain = 0; if (chain > 8) chain = 8; }
@@ -19596,6 +19688,24 @@ static void ios_xref_scan_once( void )
     }
     else if (nr)
         fprintf( stderr, "[xref] no PE header at %p\n", (void *)img );
+
+    if (g && *g)
+    {
+        uint32_t gpe = *(uint32_t *)(hdr + 0x3c);
+        unsigned char *gbuf;
+        if (gpe < sizeof(hdr) - 24 && !memcmp( hdr + gpe, "PE\0\0", 4 ) && (gbuf = malloc( XREF_CHUNK + XREF_OVER )))
+        {
+            unsigned gopt = *(uint16_t *)(hdr + gpe + 20);
+            uint32_t gpd = 0, gpds = 0;
+            if (gopt >= 112 + 4 * 8)
+            {
+                gpd = *(uint32_t *)(hdr + gpe + 24 + 112 + 3 * 8);
+                gpds = *(uint32_t *)(hdr + gpe + 24 + 112 + 3 * 8 + 4);
+            }
+            ios_code_grep( img, hdr, gpe, gopt, *(uint16_t *)(hdr + gpe + 6), gpd, gpds, gbuf, g );
+            free( gbuf );
+        }
+    }
 
     if (q && *q)
     {
