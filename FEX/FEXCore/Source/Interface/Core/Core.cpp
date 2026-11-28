@@ -1936,6 +1936,74 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       }
       DumpLocals("rsp", G[X86State::REG_RSP] & ~0x1fULL, 0x300);
       DumpLocals("rbp", (G[X86State::REG_RBP] - 0x200) & ~0x1fULL, 0x400);
+      /* ml-ring-at-mem (PRAGMATA, 2026-11-28): the lookup at exe+0x4fdab80 takes its table in
+       * rcx and the key in rdx; on vkd3d-proton the table is on but empty and the game crashes,
+       * on Madeira's D3D12 it runs. MADEIRA_BLOCK_RING_AT_MEM = comma-separated "reg:len" (the
+       * memory a register points at) and "*reg+off:len" (the memory the pointer stored at
+       * reg+off points at), e.g. "rcx:0x40,*rcx+0x30:0x80,rdx:0x40", dumped as [ring-at] mem
+       * lines on entry. Lengths are capped at 0x400. Reads go through IosSafeReadGuest. */
+      if (const char* M = std::getenv("MADEIRA_BLOCK_RING_AT_MEM"); M && *M) {
+        static const struct {
+          const char* Name;
+          int Reg;
+        } Regs[] = {
+          {"rax", X86State::REG_RAX}, {"rbx", X86State::REG_RBX}, {"rcx", X86State::REG_RCX}, {"rdx", X86State::REG_RDX},
+          {"rsi", X86State::REG_RSI}, {"rdi", X86State::REG_RDI}, {"rbp", X86State::REG_RBP}, {"rsp", X86State::REG_RSP},
+          {"r8", X86State::REG_R8},   {"r9", X86State::REG_R9},   {"r10", X86State::REG_R10}, {"r11", X86State::REG_R11},
+          {"r12", X86State::REG_R12}, {"r13", X86State::REG_R13}, {"r14", X86State::REG_R14}, {"r15", X86State::REG_R15},
+        };
+        const char* P = M;
+        while (*P) {
+          while (*P == ',' || *P == ' ') {
+            P++;
+          }
+          if (!*P) {
+            break;
+          }
+          const char* Item = P;
+          bool Deref = *P == '*';
+          if (Deref) {
+            P++;
+          }
+          int Reg = -1;
+          for (const auto& R : Regs) {
+            const size_t L = strlen(R.Name);
+            if (!strncmp(P, R.Name, L) && (P[L] == ':' || P[L] == '+')) {
+              Reg = R.Reg;
+              P += L;
+              break;
+            }
+          }
+          uint64_t Off = 0, Len = 0x40;
+          if (Reg >= 0 && *P == '+') {
+            Off = strtoull(P + 1, const_cast<char**>(&P), 0);
+          }
+          if (Reg >= 0 && *P == ':') {
+            Len = strtoull(P + 1, const_cast<char**>(&P), 0);
+          }
+          const char* End = P;
+          while (*End && *End != ',') {
+            End++;
+          }
+          char Tag[48];
+          snprintf(Tag, sizeof(Tag), "mem %.*s", static_cast<int>(std::min<size_t>(End - Item, 32)), Item);
+          P = End;
+          if (Reg < 0) {
+            LogMan::Msg::EFmt("[ring-at] {}: not understood (use reg:len or *reg+off:len)", static_cast<const char*>(Tag));
+            continue;
+          }
+          uint64_t Addr = G[Reg] + Off;
+          if (Deref && !IosSafeReadGuest(Addr, reinterpret_cast<uint8_t*>(&Addr), sizeof(Addr))) {
+            LogMan::Msg::EFmt("[ring-at] {}: pointer at {:#x} unreadable", static_cast<const char*>(Tag), G[Reg] + Off);
+            continue;
+          }
+          if (!Len || Len > 0x400) {
+            Len = 0x400;
+          }
+          LogMan::Msg::EFmt("[ring-at] {} -> {:#x}", static_cast<const char*>(Tag), Addr);
+          DumpLocals(Tag, Addr, (Len + 31) & ~31ULL);
+        }
+      }
       LogMan::Msg::EFmt("[ring-at] end");
     }
   }
