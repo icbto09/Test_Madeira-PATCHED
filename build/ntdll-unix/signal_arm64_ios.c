@@ -12876,6 +12876,29 @@ static void ios_guest_obj_probe( ucontext_t *context, uint64_t rip )
         ios_guest_obj_describe( gpr[i].name, v, 6 );
     }
 
+    /* MADEIRA_GUEST_OBJ_AT = comma-separated hex addresses (globals in the game image, say):
+     * at the fault, print the pointer stored at each and describe what it points to. PRAGMATA's
+     * engine objects register with the manager at 0x14ba1c5d0 only if it exists when they are
+     * built; on vkd3d-proton the process is gone before the [thread-stacks] dump can read it. */
+    {
+        const char *at = getenv( "MADEIRA_GUEST_OBJ_AT" );
+        while (at && *at)
+        {
+            char *end = NULL, what[48];
+            uint64_t va = strtoull( at, &end, 16 ), val = 0;
+            if (end == at) { at++; continue; }
+            at = end;
+            if (!ios_guest_ctx_read( va, &val, 8 ))
+            {
+                ERR("  [guest-obj] [%llx] unreadable\n", (unsigned long long)va);
+                continue;
+            }
+            ERR("  [guest-obj] [%llx] = %llx\n", (unsigned long long)va, (unsigned long long)val);
+            snprintf( what, sizeof(what), "*%llx", (unsigned long long)va );
+            if (val) ios_guest_obj_describe( what, val, 8 );
+        }
+    }
+
     if (!ios_guest_ctx_read( rip, code, sizeof(code) ) || memcmp( code, lookup_sig, sizeof(code) )) return;
     {
         uint64_t key = REGn_sig( 8, context ), r13 = REGn_sig( 20, context );

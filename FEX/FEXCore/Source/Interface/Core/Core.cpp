@@ -1840,6 +1840,59 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    * compiled, which is the first time it runs, log this thread's whole ring (4096 block
    * entries, oldest first) in the usual [block-ring] form, once per process. Log-only: reads
    * through IosSafeReadGuest and changes no state. Studying only; the game is not changed. */
+  /* iOS-Madeira ring-hit (PRAGMATA, 2026-11-28): engine objects register with a global manager
+   * only if it already exists when they are built; on vkd3d-proton the table they fill is empty
+   * when the render thread first reads it, on Madeira's D3D12 it holds 4 entries. Order matters,
+   * so record when each step first runs. env.MADEIRA_BLOCK_RING_HIT = comma-separated hex RVAs in
+   * the main exe (up to 16): the first compile of each, which is its first run, logs
+   * "[ring-hit] exe+RVA first ran on thread state T at <ms since the first hit>". No ring needed,
+   * once per address, log only. */
+  {
+    static std::atomic<int> HitCount {-1};
+    static uint64_t HitRva[16];
+    static std::atomic<bool> HitDone[16];
+    static std::atomic<uint64_t> HitT0 {0};
+    int Count = HitCount.load(std::memory_order_acquire);
+    if (Count < 0) {
+      static std::atomic<bool> Parsing {false};
+      if (!Parsing.exchange(true)) {
+        int K = 0;
+        if (const char* E = std::getenv("MADEIRA_BLOCK_RING_HIT"); E && *E) {
+          const char* P = E;
+          while (*P && K < 16) {
+            char* End = nullptr;
+            const uint64_t V = strtoull(P, &End, 16);
+            if (End == P) {
+              P++;
+              continue;
+            }
+            if (V) {
+              HitRva[K++] = V;
+            }
+            P = End;
+          }
+        }
+        HitCount.store(K, std::memory_order_release);
+        Count = K;
+      } else {
+        Count = 0;
+      }
+    }
+    if (Count > 0 && IosMainImageBase()) {
+      const uint64_t Rva = GuestRIP - IosMainImageBase();
+      for (int K = 0; K < Count; K++) {
+        if (HitRva[K] == Rva && !HitDone[K].exchange(true, std::memory_order_relaxed)) {
+          const uint64_t Now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count();
+          uint64_t T0 = 0;
+          HitT0.compare_exchange_strong(T0, Now);
+          T0 = HitT0.load();
+          LogMan::Msg::EFmt("[ring-hit] exe+{:#x} first ran on thread state {} at +{} ms (since the first hit)", Rva,
+                            static_cast<const void*>(Thread), Now - T0);
+        }
+      }
+    }
+  }
   {
     static std::atomic<uint64_t> RingAtRva {~0ULL};   /* ~0 = not read yet, 0 = off */
     static std::atomic<bool> RingAtDone {false};
