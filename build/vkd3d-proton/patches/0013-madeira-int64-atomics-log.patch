@@ -1,0 +1,56 @@
+vkd3d-proton: name every shader that uses 64-bit atomics ([vkd3d-i64atomic])
+
+Madeira, 2026-11-28. LGPL-2.1-or-later like vkd3d-proton.
+
+PRAGMATA reaches its main menu on Android, where every working setup uses Turnip
+(native 64-bit atomics), and gets past its render thread's first upload on Madeira's
+own D3D12; on vkd3d-proton over KosmicKrisp it crashes there on an engine table that
+was never filled. KosmicKrisp reports no 64-bit atomics; 0006 claims them so the game
+starts, which also lets shaders using them past d3d12_device_validate_shader_meta.
+Log each such shader (hash, buffer/shared or typed image), 64 lines then powers of
+two, and once the driver's own feature bits. Log only.
+
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -11110,8 +11110,41 @@
+     return hr;
+ }
+ 
++/* Madeira: PRAGMATA runs on Android (Turnip, with native 64-bit atomics) and on
++ * Madeira's own D3D12, but on vkd3d-proton over KosmicKrisp it crashes on an engine
++ * table that is never filled. KosmicKrisp reports no 64-bit atomics at all; 0006
++ * (MADEIRA_VKD3D_ATOMIC64) claims them anyway so the game starts, which also lets
++ * shaders using them through the check below. Name each such shader, so a run shows
++ * whether the game compiles any before the crash: "[vkd3d-i64atomic] #N shader <hash>
++ * buffer/shared|typed-image", 64 lines at most, plus a running count. Log only. */
++static void madeira_log_int64_atomics(const struct vkd3d_shader_meta *meta)
++{
++    static LONG count;
++    LONG n;
++
++    if (!(meta->flags & (VKD3D_SHADER_META_FLAG_USES_INT64_ATOMICS | VKD3D_SHADER_META_FLAG_USES_INT64_ATOMICS_IMAGE)))
++        return;
++    n = InterlockedIncrement(&count);
++    if (n <= 64 || !(n & (n - 1)))
++        INFO("[vkd3d-i64atomic] #%d shader %016"PRIx64" uses 64-bit atomics:%s%s\n",
++                (int)n, meta->hash,
++                (meta->flags & VKD3D_SHADER_META_FLAG_USES_INT64_ATOMICS) ? " buffer/shared" : "",
++                (meta->flags & VKD3D_SHADER_META_FLAG_USES_INT64_ATOMICS_IMAGE) ? " typed-image" : "");
++}
++
+ bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct vkd3d_shader_meta *meta)
+ {
++    madeira_log_int64_atomics(meta);
++    if ((meta->flags & (VKD3D_SHADER_META_FLAG_USES_INT64_ATOMICS | VKD3D_SHADER_META_FLAG_USES_INT64_ATOMICS_IMAGE)))
++    {
++        static LONG drv_logged;
++        if (!InterlockedExchange(&drv_logged, 1))
++            INFO("[vkd3d-i64atomic] driver features: shaderBufferInt64Atomics %u, shaderSharedInt64Atomics %u, shaderImageInt64Atomics %u\n",
++                    device->device_info.vulkan_1_2_features.shaderBufferInt64Atomics,
++                    device->device_info.vulkan_1_2_features.shaderSharedInt64Atomics,
++                    device->device_info.shader_image_atomic_int64_features.shaderImageInt64Atomics);
++    }
++
+     /* For pragmatic reasons, allow a shader to use FP16 on Turnip even if we cannot expose the "true" FP16 (denorm control).
+      * Too many games are bugged and assumes that FP16 just works and will crash without this workaround.
+      * The pragmatically correct thing to do here is to allow it as long as the shader is otherwise valid. */
