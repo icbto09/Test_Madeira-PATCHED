@@ -15162,7 +15162,28 @@ static HRESULT mad_create_resource(struct mad_device *d, D3D12_HEAP_TYPE heap_ty
                                    const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out) {
     return mad_create_resource_at(d, heap_type, desc, riid, out, NULL, 0);
 }
+static HRESULT mad_create_resource_at_impl(struct mad_device *d, D3D12_HEAP_TYPE heap_type,
+                                      const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out,
+                                      struct mad_memheap *ph, UINT64 poff);
+/* madeira res-ptr (PRAGMATA, 2026-11-30): the game keeps a table that maps D3D12 resources to
+ * other resources; on Madeira's D3D12 it holds 4 pairs a second into the run, on vkd3d-proton
+ * none, and the render thread's first lookup crashes there. The keys and values are this
+ * library's resource objects, so log each one's serial next to the pointer the game gets:
+ * "[res-ptr] r#N <short desc> -> <ptr> (committed heap type T | heapH +off)". 3000 lines. */
 static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap_type,
+                                      const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out,
+                                      struct mad_memheap *ph, UINT64 poff) {
+    static LONG said;
+    HRESULT hr = mad_create_resource_at_impl(d, heap_type, desc, riid, out, ph, poff);
+    if (SUCCEEDED(hr) && out && *out && InterlockedIncrement(&said) <= 3000) {
+        char t[80];
+        mad_res_short((const struct mad_resource *)*out, t, sizeof t);
+        if (ph) d3d12_log("[res-ptr] %s -> %p (heap%u +%llu)\n", t, *out, ph->serial, (unsigned long long)poff);
+        else d3d12_log("[res-ptr] %s -> %p (committed, heap type %u)\n", t, *out, (unsigned)heap_type);
+    }
+    return hr;
+}
+static HRESULT mad_create_resource_at_impl(struct mad_device *d, D3D12_HEAP_TYPE heap_type,
                                       const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out,
                                       struct mad_memheap *ph, UINT64 poff) {
     struct mad_resource *r;
