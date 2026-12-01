@@ -83,10 +83,13 @@ ar() { touch "$2"; }
     entry_path = pipeline / 'tools/build-ipa.sh'
     entry_path.parent.mkdir()
     entry_path.write_text(entry)
+    # A script the entry point sources (". "$ROOT/tools/build/rpmalloc-mirror.sh", 0.2.181) runs in its
+    # shell, so its stand-in must not exit: that would end build-ipa.sh before packaging.
+    sourced = set(re.findall(r'^\s*\. "\$ROOT/([^"]+\.sh)"', entry, re.M))
     for relative in set(re.findall(r'"\$ROOT/([^"]+\.sh)"', entry)) | {'build/rppairing-ios/build.sh'}:
         path = pipeline / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('#!/bin/bash\nexit 0\n')
+        path.write_text('# stand-in, sourced\n' if relative in sourced else '#!/bin/bash\nexit 0\n')
         path.chmod(0o755)
     (pipeline / 'tools/build/runtime-components.py').write_text('import sys\nassert sys.argv[1:] == ["build", "all"]\n')
     pairing = pipeline / 'build/rppairing-ios'
