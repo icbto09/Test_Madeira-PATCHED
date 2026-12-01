@@ -70,3 +70,8 @@ licence (MIT).
   becomes `tN = 0; atomic_max|min_explicit(...)`; a `[kk-i64atomic]` line counts rewrites and those
   whose old value was read (that value is now 0). `MADEIRA_KK_I64_ATOMIC_REWRITE=0` turns it off.
   Touches only `bridge/mtl_compiler.m`; applies after 0009.
+- `kosmickrisp-ios-0011-geometry-shaders.patch` (0.2.100, PRAGMATA): backport of upstream Mesa
+  MR 44786 (junminlee2004): geometry shaders run as compute through the poly library, adjacency
+  topologies, `geometryShader` advertised. 26.3.1 has none, and vkd3d-proton's VS/GS/FS pipelines
+  failed to compile. One diff against 26.3.1 + 0001-0010; only change from upstream is the
+  pre-render loop calling 0008's `kk_compile_compute_pipeline_impl`.
