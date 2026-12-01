@@ -1163,6 +1163,20 @@ static HRESULT WINAPI client_GetSharedModeEnginePeriod(IAudioClient3 *iface,
     if (FAILED(hr = get_periods(This, &def_period, &min_period)))
         return hr;
 
+    /* Playport: the iOS output unit takes about 21 ms of frames per callback. A client
+     * that keeps one engine period queued (Godot's IAudioClient3 path sets its buffer to
+     * the period) gave at most 10 ms to each, half its sound and a hole in every
+     * callback; 40 ms leaves it a whole callback and the time to top up. */
+    /* Madeira: env.MADEIRA_PP_OFF = all or audioclient3-period turns this off. */
+    {
+        WCHAR off[64];
+        DWORD n = GetEnvironmentVariableW( L"MADEIRA_PP_OFF", off, ARRAY_SIZE(off) );
+        if (!n || n >= ARRAY_SIZE(off) || (wcscmp( off, L"all" ) && !wcsstr( off, L"audioclient3-period" )))
+        {
+            def_period = max( def_period, 400000 );
+            min_period = max( min_period, 400000 );
+        }
+    }
     *default_period_frames = MulDiv(def_period, format->nSamplesPerSec, 10000000);
     *min_period_frames     = MulDiv(min_period, format->nSamplesPerSec, 10000000);
     *max_period_frames     = *default_period_frames;

@@ -3487,6 +3487,32 @@ static BOOL font_EnumFonts( PHYSDEV dev, LOGFONTW *lf, font_enum_proc proc, LPAR
             if (!enum_face_charsets( family, face, enum_charsets, count, proc, lparam, NULL ))
                 return FALSE; /* enum_face_charsets() unlocked font_lock */
 	}
+        /* Madeira: also list each FontSubstitutes / Replacements name that has no family of its own
+         * (e.g. "Arial" -> Tahoma) under the substitute's name. Games that pick fonts from the full
+         * list (Unity: RimWorld) otherwise never see "Arial" and draw no text.
+         * Off: env.MADEIRA_FONT_ALIAS_ENUM = 0. */
+        {
+            const char *alias_env = getenv( "MADEIRA_FONT_ALIAS_ENUM" );
+            if (!alias_env || alias_env[0] != '0')
+            {
+                struct gdi_font_subst *subst;
+                LIST_FOR_EACH_ENTRY( subst, &font_subst_list, struct gdi_font_subst, entry )
+                {
+                    struct gdi_font_family *target = NULL, *other;
+                    BOOL has_own = FALSE;
+                    if (subst->from_charset != -1) continue;
+                    WINE_RB_FOR_EACH_ENTRY( other, &family_name_tree, struct gdi_font_family, name_entry )
+                    {
+                        if (family_matches( other, subst->names )) { has_own = TRUE; break; }
+                        if (!target && family_matches( other, get_subst_to_name( subst ))) target = other;
+                    }
+                    if (has_own || !target) continue;
+                    face = LIST_ENTRY( list_head(get_family_face_list(target)), struct gdi_font_face, entry );
+                    if (!enum_face_charsets( target, face, enum_charsets, count, proc, lparam, subst->names ))
+                        return FALSE; /* enum_face_charsets() unlocked font_lock */
+                }
+            }
+        }
     }
     pthread_mutex_unlock( &font_lock );
     return TRUE;

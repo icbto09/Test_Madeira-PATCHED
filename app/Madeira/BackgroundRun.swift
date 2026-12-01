@@ -99,6 +99,8 @@ import UserNotifications
         started = true
         // No command buffer leaves a game thread while Madeira is away (Winios/MetalBackgroundGate.m).
         if MadeiraConfig.get("background-gpu-gate") != "0" {
+            // env.MADEIRA_METAL_GATE_SKIP_SYSTEM = 0: hold SwiftUI's render thread too (0.2.180 behaviour).
+            madeira_metal_gate_skip_system(MadeiraConfig.flag("MADEIRA_METAL_GATE_SKIP_SYSTEM") ? 1 : 0)
             log("Metal background gate: \(madeira_metal_gate_install()) command buffer class(es)")
         }
         let nc = NotificationCenter.default

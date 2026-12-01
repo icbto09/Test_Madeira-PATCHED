@@ -32,7 +32,12 @@ struct IosAliasEntry {
   uint64_t Size;
   uint64_t _Padding;  // Keeps the struct 32-byte to make array stride a power of 2.
 };
-constexpr int kMaxEntries = 256;
+/* fo4-alias-table-1024: was 256. Fallout 4 loads ~380 images and the 256 cap
+ * silently refused the rest (log: alias-table=256/256 refused=121), so d3d11.dll's
+ * pool copy was unknown to FEX and the first call into it died with NoExec.
+ * kMaxEntries is the array size; the cap actually used is IosAliasCap, default
+ * kMaxEntries, set to 256 by env.MADEIRA_ALIAS_TABLE_MAX = 256 (the old behaviour). */
+constexpr int kMaxEntries = 1024;
 
 // extern "C" storage (not anonymous-namespace) so Module.S's ExitFunctionEC
 // can reach the table via adrp/:lo12: — it translates the branch target
@@ -41,6 +46,7 @@ constexpr int kMaxEntries = 256;
 extern "C" {
 IosAliasEntry IosAliasEntries[kMaxEntries];
 volatile int IosAliasCount = 0;
+volatile int IosAliasCap = kMaxEntries;  // fo4-alias-table-1024: runtime cap, Module.cpp ProcessInit
 
 // 2026-09-23 LAST-HIT CACHE. Index of the entry that satisfied the most recent
 // lookup, probed by Module.S BEFORE the linear scan.
@@ -52,8 +58,8 @@ volatile int IosAliasCount = 0;
 // retired index simply misses and falls into the scan. No generation counter, no
 // barrier, and nothing a wrong value can do beyond costing one extra compare.
 //
-// Module.S masks the value with 0xFF instead of range-checking it, so kMaxEntries
-// must stay a power of two no larger than 256.
+// Module.S masks the value with 0x3FF instead of range-checking it, so kMaxEntries
+// must stay a power of two no larger than 1024.
 volatile int IosAliasHot = 0;
 
 // [0] = calls whose target was translated to its JIT-pool copy inline,
@@ -135,7 +141,7 @@ volatile int IosFfsBypassEnable = 1;
 IosAliasEntry* volatile IosAliasLast = nullptr;
 }
 
-static_assert(kMaxEntries == 256, "Module.S bounds IosAliasHot with `and #0xff`");
+static_assert(kMaxEntries == 1024, "Module.S bounds IosAliasHot with `and #0x3ff`");
 
 namespace {
 IosAliasEntry* const g_Entries = IosAliasEntries;
@@ -233,6 +239,9 @@ uint64_t IosMonoResolveRW(uint64_t GuestAddr, uint64_t Size) {
     const uint64_t Base = B->aliases[i].guest_rx;
     const uint64_t Sz = B->aliases[i].size;
     const uint64_t RW = B->aliases[i].host_rw;
+    // ml-erE014: an acquire load of G2 does not keep the three loads above before it; without this fence
+    // a record torn by a concurrent update could pass G1 == G2. Seqlock reader fence (Linux smp_rmb).
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const uint32_t G2 = __atomic_load_n(&B->aliases[i].generation, __ATOMIC_ACQUIRE);
     if (G1 != G2) {
       continue;  // changed under us
@@ -256,6 +265,11 @@ void ios_fex_mono_arm(uint64_t Base, uint64_t End) {
   ios_fex_mono_report_armed(Base, End);
 }
 
+/* ml-erE011: 1 = ios_fex_mono_take_pending reads the TEB from the TSD slot; 0 = the old
+ * NtCurrentTeb() (x18) read. Set from env.MADEIRA_EC_MONO_TEB_TSD in Module.cpp ProcessInit. */
+volatile int IosMonoTebTsd = 1;  // C linkage (this extern "C" block): Module.cpp sets it
+extern uint32_t IosTebTsdOffset; // defined in FEXCore Arm64Emitter.cpp
+
 /* Take this context's pending event, if any. One-shot: the slot moves to state 2
  * and never fires again for this process, so a mis-detection cannot loop.
  *
@@ -266,7 +280,21 @@ int ios_fex_mono_take_pending(uint64_t* BlockBegin, uint64_t* HostPC, uint64_t* 
   if (!B) {
     return 0;
   }
-  const uint64_t Context = reinterpret_cast<uint64_t>(NtCurrentTeb()->ProcessEnvironmentBlock);
+  /* ml-erE011: the TEB from the TSD slot (TPIDRRO_EL0 + IosTebTsdOffset, as IosMainImageBase below
+   * and Module.cpp IOSLoadTEB do), not NtCurrentTeb(): that reads x18, which iOS clobbers, and this
+   * runs from CompileBlock (WOW64/IosMonoBridge.cpp made the same change). An empty slot falls back
+   * to NtCurrentTeb(), as IOSLoadTEB does. */
+  const _TEB* Teb = nullptr;
+  if (IosMonoTebTsd && IosTebTsdOffset) {
+    uintptr_t Tpidrro;
+    __asm__ volatile("mrs %0, TPIDRRO_EL0" : "=r"(Tpidrro));
+    Tpidrro &= ~uintptr_t(7);
+    Teb = *reinterpret_cast<const _TEB* const*>(Tpidrro + IosTebTsdOffset);
+  }
+  if (!Teb) {
+    Teb = NtCurrentTeb();
+  }
+  const uint64_t Context = reinterpret_cast<uint64_t>(Teb->ProcessEnvironmentBlock);
   if (!Context) {
     return 0;
   }
@@ -763,7 +791,7 @@ void BTCpu64IosAddAliasMapping(uint64_t PeBase, uint64_t JitBase, uint64_t Size)
     }
   }
 
-  if (count >= kMaxEntries) {
+  if (count >= IosAliasCap) {
     /* ml1106: a silent refusal here means ExitFunctionEC never translates this
      * image, so EVERY x64->EC call into it pays a Mach exec-fault redirect
      * (ph-rdr59: 69k of every 100k redirects were one kernelbase export). */

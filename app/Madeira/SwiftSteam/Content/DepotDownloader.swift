@@ -899,6 +899,8 @@ final class DepotDownloader {
 
     private nonisolated static func download(_ urlString: String) async throws -> Data {
         guard let url = URL(string: urlString) else { throw SteamError.chunkDownloadFailed("Invalid content URL.") }
+        // Off by default. Any failure falls back to URLSession below; the caller still verifies every chunk.
+        if DualNetworkDownload.enabled, let data = try? await DualNetworkDownload.fetch(url) { return data }
         let (data, response) = try await http.data(from: url)
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
             throw SteamError.contentHTTP((response as? HTTPURLResponse)?.statusCode ?? 0)

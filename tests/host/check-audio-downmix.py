@@ -32,6 +32,7 @@ harness = r"""
 #include <math.h>
 typedef unsigned char BYTE; typedef uint16_t WORD; typedef uint32_t UINT32, DWORD, UInt32;
 typedef void *HANDLE;
+static int g_pp_audio_nan_on = 1;   /* pp-audio-nan: the mixer's NaN guard, on as in production */
 """ + fmt + stream + downmix + mix + r"""
 static int fails;
 #define NEAR(a, b) (fabsf((a) - (b)) < 1e-4f)

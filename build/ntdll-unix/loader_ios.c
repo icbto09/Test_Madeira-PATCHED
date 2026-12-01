@@ -152,6 +152,25 @@ static void fatal_error( const char *err, ... )
     vsnprintf( buf, sizeof(buf), err, args );
     va_end( args );
     os_log_error( OS_LOG_DEFAULT, "[Wine ntdll] FATAL: %{public}s", buf );
+    /* ml-erE197: os_log alone never reaches madeira-log.txt, and pthread_exit
+     * left the pseudo-process registered with the server (its waiters hang)
+     * and, on the session's boot thread, left the session "running". Log to
+     * stderr too, then end through the ml1310 route (server_ios.c
+     * ios_unix_fatal_exit: process_exit_wrapper when this process has its own
+     * server socket, else the exit() shim, which long-jumps back on the boot
+     * thread and pthread_exits elsewhere). env.MADEIRA_LOADER_FATAL_EXIT = 0
+     * keeps the old pthread_exit (the stderr line stays). */
+    dprintf( 2, "[Wine ntdll] FATAL: %s", buf );
+    {
+        static int route = -1;
+        extern void ios_unix_fatal_exit( int status, const char *why ) __attribute__((noreturn));
+        if (route < 0)
+        {
+            const char *e = getenv( "MADEIRA_LOADER_FATAL_EXIT" );
+            route = !(e && !strcmp( e, "0" ));
+        }
+        if (route) ios_unix_fatal_exit( 1, "loader fatal_error (ml-erE197)" );
+    }
     pthread_exit( NULL );
 #else
     fprintf( stderr, "wine: " );
@@ -360,6 +379,13 @@ void ios_register_proc_ident( void *peb_id, const SECTION_IMAGE_INFORMATION *inf
      * same publish order the append path uses, for the same lock-free readers. */
     for (i = 0; i < ios_proc_ident_count; i++)
         if (!ios_proc_idents[i].peb) { idx = i; break; }
+    {   /* ml-er3: a stale entry for this same PEB (a reused PEB address) is
+         * replaced rather than shadowing the new one, since lookups take the first match */
+        extern int ios_slot_reuse_on(void);
+        if (ios_slot_reuse_on())
+            for (i = 0; i < ios_proc_ident_count; i++)
+                if (ios_proc_idents[i].peb == peb_id) { idx = i; break; }
+    }
 
     if (idx >= IOS_MAX_PROC_IDENTS)
     {
@@ -402,6 +428,24 @@ void ios_proc_ident_release( void *peb_id )
         return;
     }
     dprintf(2, "[proc-ident] release: peb=%p was not registered\n", peb_id);
+}
+
+/* ml-er3: an exited child's identity goes with its fd cache (server_ios.c,
+ * process_exit_wrapper and storm-end). Before, only the 32-bit guest-window
+ * teardown released a slot, so 64-bit children filled the table. A 32-bit
+ * child's entry is left for that teardown, as before. */
+void ios_proc_ident_release_exit( void *peb_id )
+{
+    int i, n = ios_proc_ident_count;
+
+    if (!peb_id) return;
+    for (i = 0; i < n; i++)
+        if (ios_proc_idents[i].peb == peb_id)
+        {
+            if (ios_proc_idents[i].info.Machine == IMAGE_FILE_MACHINE_I386) return;
+            ios_proc_ident_release( peb_id );
+            return;
+        }
 }
 
 /* X3c: attach a private ntdll image + entry points to a registered ident. */
@@ -3189,6 +3233,7 @@ static ULONG_PTR get_image_address(void)
  * back to the one global.
  */
 static pthread_mutex_t ios_keyed_event_lock = PTHREAD_MUTEX_INITIALIZER;
+extern int ios_slot_reuse_on(void);   /* ml-er3, server_ios.c */
 static struct { void *peb; ULONG_PTR pid; HANDLE handle; } ios_keyed_events[64];
 static unsigned ios_keyed_event_next;
 
@@ -3197,10 +3242,37 @@ static void ios_keyed_event_store( void *peb, ULONG_PTR pid, HANDLE handle )
     unsigned i;
     for (i = 0; i < ARRAY_SIZE(ios_keyed_events); i++)
         if (ios_keyed_events[i].peb == peb && ios_keyed_events[i].pid == pid) break;
+    if (i == ARRAY_SIZE(ios_keyed_events) && ios_slot_reuse_on())
+    {   /* ml-er3: an empty entry, else one of an exited process, before round-robin */
+        extern int ios_peb_is_dead( const void *peb );
+        for (i = 0; i < ARRAY_SIZE(ios_keyed_events); i++)
+            if (!ios_keyed_events[i].handle) break;
+        if (i == ARRAY_SIZE(ios_keyed_events))
+            for (i = 0; i < ARRAY_SIZE(ios_keyed_events); i++)
+                if (ios_peb_is_dead( ios_keyed_events[i].peb )) break;
+    }
     if (i == ARRAY_SIZE(ios_keyed_events)) i = ios_keyed_event_next++ % ARRAY_SIZE(ios_keyed_events);
     ios_keyed_events[i].peb = peb;
     ios_keyed_events[i].pid = pid;
     ios_keyed_events[i].handle = handle;
+}
+
+/* ml-er3: an exited process's entry is emptied (server_ios.c calls this where
+ * its fd cache is released). The handle is not closed: it belonged to the dead
+ * process's handle table, which the server drops with that process. */
+void ios_default_keyed_event_release( void *peb )
+{
+    unsigned i;
+    if (!peb) return;
+    pthread_mutex_lock( &ios_keyed_event_lock );
+    for (i = 0; i < ARRAY_SIZE(ios_keyed_events); i++)
+        if (ios_keyed_events[i].peb == peb)
+        {
+            ios_keyed_events[i].peb = NULL;
+            ios_keyed_events[i].pid = 0;
+            ios_keyed_events[i].handle = 0;
+        }
+    pthread_mutex_unlock( &ios_keyed_event_lock );
 }
 
 void ios_default_keyed_event_register( HANDLE handle )

@@ -18,6 +18,13 @@ OBJ_DIR="$BUILD_DIR/obj"
 OUT_LIB="$BUILD_DIR/libdxmt_unix.a"
 
 mkdir -p "$OBJ_DIR"
+# ml-er1: the archives take every obj/*.o, so a full build starts from an empty
+# obj/ (no object of a removed source, or of the D3D12 service when it is not
+# built, is archived again). MADEIRA_ONLY=<name> recompiles one object on top
+# of the previous build's objects, so it keeps them.
+if [ -z "${MADEIRA_ONLY:-}" ]; then
+    rm -f "$OBJ_DIR"/*.o "$OBJ_DIR"/*.err
+fi
 
 COMMON_FLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=18.0 -fblocks -O2"
 INCLUDES="-I$DXMT_ROOT/include -I$DXMT_ROOT/libs -I$DXMT_SRC/winemetal -I$DXMT_SRC/airconv"
@@ -355,16 +362,35 @@ fi
 
 echo ""
 echo "=== Archiving libdxmt_unix.a ==="
+# ml-er1: `ar rcs` into an existing archive keeps members it is not given; a
+# fresh archive does not. The old member list drives the in-place path below.
+OLD_MEMBERS=""
+if [ -f "$OUT_LIB" ]; then OLD_MEMBERS=$(xcrun -sdk iphoneos ar t "$OUT_LIB" | grep '\.o$' || true); fi
+rm -f "$OUT_LIB"
 xcrun -sdk iphoneos ar rcs "$OUT_LIB" "$OBJ_DIR"/*.o
 echo "Built: $OUT_LIB ($(wc -c < "$OUT_LIB" | tr -d ' ') bytes)"
 
 # The app links libdxmt_combined.a (this unix side merged with the LLVM archives
 # airconv needs), NOT libdxmt_unix.a. Refreshing only the latter is how a change
 # here reaches nothing: the app would keep linking the previous objects and the
-# build would look clean. Replace our members in place and re-index.
+# build would look clean.
+# ml-er1: when the LLVM archives are here, build it fresh every time (as for a
+# first build), so no old member survives. Without them, update it in place as
+# before, but first delete our members that this build no longer has.
 COMBINED="$BUILD_DIR/libdxmt_combined.a"
-if [ -f "$COMBINED" ]; then
-    echo "=== Refreshing libdxmt_combined.a ==="
+LLVM_ARCHIVES=("$LLVM_BUILD"/lib/libLLVM*.a)
+if [ -f "$COMBINED" ] && [ -f "${LLVM_ARCHIVES[0]}" ]; then
+    echo "=== Rebuilding libdxmt_combined.a ==="
+    rm -f "$COMBINED"
+    xcrun -sdk iphoneos libtool -static -o "$COMBINED" "$OUT_LIB" "${LLVM_ARCHIVES[@]}"
+    echo "Rebuilt: $COMBINED ($(wc -c < "$COMBINED" | tr -d ' ') bytes)"
+    APP_COPY="$REPO_ROOT/app/Madeira/libdxmt_combined.a"
+    if [ -f "$APP_COPY" ]; then cp "$COMBINED" "$APP_COPY"; echo "Staged: $APP_COPY"; fi
+elif [ -f "$COMBINED" ]; then
+    echo "=== Refreshing libdxmt_combined.a (no LLVM archives here) ==="
+    for m in $OLD_MEMBERS; do
+        [ -f "$OBJ_DIR/$m" ] || xcrun -sdk iphoneos ar d "$COMBINED" "$m" 2>/dev/null || true
+    done
     xcrun -sdk iphoneos ar r "$COMBINED" "$OBJ_DIR"/*.o
     xcrun -sdk iphoneos ranlib "$COMBINED"
     echo "Refreshed: $COMBINED ($(wc -c < "$COMBINED" | tr -d ' ') bytes)"
@@ -372,7 +398,6 @@ if [ -f "$COMBINED" ]; then
     if [ -f "$APP_COPY" ]; then cp "$COMBINED" "$APP_COPY"; echo "Staged: $APP_COPY"; fi
 else
     echo "=== Creating libdxmt_combined.a ==="
-    LLVM_ARCHIVES=("$LLVM_BUILD"/lib/libLLVM*.a)
     [ -f "${LLVM_ARCHIVES[0]}" ] || { echo "ERROR: build the iOS LLVM libraries first"; exit 1; }
     xcrun -sdk iphoneos libtool -static -o "$COMBINED" "$OUT_LIB" "${LLVM_ARCHIVES[@]}"
     cp "$COMBINED" "$REPO_ROOT/app/Madeira/libdxmt_combined.a"

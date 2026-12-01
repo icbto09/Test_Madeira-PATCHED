@@ -132,7 +132,8 @@ ok("retestReason ??" not in rs, "the sheet no longer reads a stored retestReason
 pill = re.search(r"struct RunStatusPill: View \{(.*?)\n\}", rs, re.S).group(1)
 ok("Button(action: why)" in pill and ".frame(minWidth: 44, minHeight: 44)\n            .contentShape(Rectangle())" in pill,
    "the pill is a Button with a 44 pt area")
-ok('.accessibilityLabel(status.tier.word + ". " + L("Why this rating"))' in pill, 'VoiceOver label is "<tier>. Why this rating"')
+ok('.accessibilityLabel((stopped ? L("Stopped last time") : status.tier.word) + ". " + L("Why this rating"))' in pill,
+   'VoiceOver label is "<tier>. Why this rating" ("Stopped last time. Why this rating" after a stop, badge-after-stop)')
 ok(".padItem(padID, when: pad, capsule: true, press: why)" in pill, "A on the highlighted pill opens the sheet")
 lib = read("app/Madeira/Library.swift")
 ok(".padLayerAlt(RunBadge.enabled && entry.desktop != true ? { runWhy = true } : nil)" in lib, "Y on the game page opens the sheet")

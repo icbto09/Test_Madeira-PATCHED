@@ -121,28 +121,39 @@ PATCHED_FILES=(
     "storage_device_ios:storage_device_ios.c:storage_device_ios.o"
 )
 
+# ml-er1: the base archive is reused only while it was built from this wine
+# tree: its stamp is a hash of wine/VERSION, the server sources and headers and
+# the protocol header. A missing or different stamp (for example after a Wine
+# update) rebuilds the base from source. The app's copy is never used as a base:
+# nothing records which wine tree it came from.
+BASE_STAMP_FILE="$OBJ_DIR/libwineserver.base-stamp"
+BASE_STAMP=$(cat "$WINE_SRC/VERSION" "$WINE_SRC"/server/*.c "$WINE_SRC"/server/*.h \
+    "$WINE_SRC/include/wine/server_protocol.h" "$BUILD_DIR/config_ios.h" | shasum -a 256 | cut -c1-64)
+if [ -f "$OBJ_DIR/libwineserver.a" ] && [ "$(cat "$BASE_STAMP_FILE" 2>/dev/null)" != "$BASE_STAMP" ]; then
+    echo "=== wineserver base archive is not from this wine tree: rebuilding it ==="
+    rm -f "$OBJ_DIR/libwineserver.a"
+fi
+
 # A clean checkout has no base archive. Compile the unchanged server sources
 # with the same iOS flags; the replacements below supply the patched sources.
 if [ ! -f "$OBJ_DIR/libwineserver.a" ]; then
-    if [ -f "$APP_LIB" ]; then
-        cp "$APP_LIB" "$OBJ_DIR/libwineserver.a"
-    else
-        [ "${1:-all}" = all ] || { echo "ERROR: build all sources first (run without arguments)"; exit 1; }
-        echo "=== Building wineserver base from source ==="
-        BASE_OBJECTS=()
-        while read -r file; do
-            name="${file%.c}"
-            replaced=0
-            for entry in "${PATCHED_FILES[@]}"; do
-                [ "${entry##*:}" != "$name.o" ] || replaced=1
-            done
-            [ "$replaced" = 0 ] || continue
-            compile_one "$WINE_SRC/server/$file" "$name"
-            BASE_OBJECTS+=("$OBJ_DIR/$name.o")
-        done < <(sed -nE 's/^[[:space:]]+([[:alnum:]_]+\.c)[[:space:]\\]*$/\1/p' "$WINE_SRC/server/Makefile.in")
-        [ "${#BASE_OBJECTS[@]}" -gt 0 ] || { echo "ERROR: no Wine server sources found"; exit 1; }
-        ar rcs "$OBJ_DIR/libwineserver.a" "${BASE_OBJECTS[@]}"
-    fi
+    rm -f "$BASE_STAMP_FILE"
+    [ "${1:-all}" = all ] || { echo "ERROR: build all sources first (run without arguments)"; exit 1; }
+    echo "=== Building wineserver base from source ==="
+    BASE_OBJECTS=()
+    while read -r file; do
+        name="${file%.c}"
+        replaced=0
+        for entry in "${PATCHED_FILES[@]}"; do
+            [ "${entry##*:}" != "$name.o" ] || replaced=1
+        done
+        [ "$replaced" = 0 ] || continue
+        compile_one "$WINE_SRC/server/$file" "$name"
+        BASE_OBJECTS+=("$OBJ_DIR/$name.o")
+    done < <(sed -nE 's/^[[:space:]]+([[:alnum:]_]+\.c)[[:space:]\\]*$/\1/p' "$WINE_SRC/server/Makefile.in")
+    [ "${#BASE_OBJECTS[@]}" -gt 0 ] || { echo "ERROR: no Wine server sources found"; exit 1; }
+    ar rcs "$OBJ_DIR/libwineserver.a" "${BASE_OBJECTS[@]}"
+    echo "$BASE_STAMP" > "$BASE_STAMP_FILE"
 fi
 
 echo "=== Building kill wrapper (without kill macro) ==="

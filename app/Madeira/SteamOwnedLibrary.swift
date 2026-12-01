@@ -1741,7 +1741,7 @@ final class SteamOwnedLibrary: ObservableObject {
                 handleSessionError(error, context: "depot")
                 outcome = .failed(SteamSignIn.message(error))
             } else if let missing = error as? SteamDriveMissing {
-                let message = "\(missing.name) is not connected. Plug it in and restart Madeira, or choose This iPhone under Settings › External drives."
+                let message = String(format: L("%@ is not connected. Plug it in and restart Madeira, or choose %@ under Settings › External drives."), missing.name, ExternalDrives.thisDevice)
                 downloads[appID]?.state = .failed(message)
                 SteamLog.event("[steam-depot] failed app=\(appID) reason=drive-missing")
                 outcome = .failed(message)

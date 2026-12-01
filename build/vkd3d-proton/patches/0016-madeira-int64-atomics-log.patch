@@ -5,14 +5,15 @@ Madeira, 2026-11-28. LGPL-2.1-or-later like vkd3d-proton.
 PRAGMATA reaches its main menu on Android, where every working setup uses Turnip
 (native 64-bit atomics), and gets past its render thread's first upload on Madeira's
 own D3D12; on vkd3d-proton over KosmicKrisp it crashes there on an engine table that
-was never filled. KosmicKrisp reports no 64-bit atomics; 0006 claims them so the game
+was never filled. KosmicKrisp reports no 64-bit atomics; 0009 claims them so the game
 starts, which also lets shaders using them past d3d12_device_validate_shader_meta.
 Log each such shader (hash, buffer/shared or typed image), 64 lines then powers of
 two, and once the driver's own feature bits. Log only.
-
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 1746a67..f3856af 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -11110,8 +11110,41 @@
+@@ -11110,8 +11110,41 @@ out_free_mutex:
      return hr;
  }
  

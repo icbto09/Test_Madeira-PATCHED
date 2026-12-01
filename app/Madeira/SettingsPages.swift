@@ -9,7 +9,7 @@ import SwiftUI
 
 enum SettingsPages {
     enum Page: Hashable, CaseIterable {
-        case steam, gog, itch, epic, ea, runtimes, displayGraphics, memory, pointer, jit, signing, saves, drives,
+        case steam, gog, itch, epic, ea, runtimes, displayGraphics, memory, pointer, jit, signing, storage, saves, drives,
              appearance, advanced, logs, credits
 
         var title: String {
@@ -25,6 +25,7 @@ enum SettingsPages {
             case .pointer: return "Pointer and touch"
             case .jit: return "JIT"
             case .signing: return "Signing"
+            case .storage: return "Storage"
             case .saves: return "Saves and backups"
             case .drives: return "External drives"
             case .appearance: return "Appearance"
@@ -47,6 +48,7 @@ enum SettingsPages {
             case .pointer: return "cursorarrow"
             case .jit: return "bolt"
             case .signing: return "signature"
+            case .storage: return "internaldrive"
             case .saves: return "externaldrive.badge.timemachine"
             case .drives: return "externaldrive"
             case .appearance: return "paintpalette"
@@ -75,7 +77,7 @@ enum SettingsPages {
             case .jit: return rgb(0xe0a000)
             case .signing: return rgb(0x3a8fb7)
             case .saves: return rgb(0x4b8f5a)
-            case .drives, .advanced, .logs: return rgb(0x6b6f78)
+            case .storage, .drives, .advanced, .logs: return rgb(0x6b6f78)
             case .appearance: return rgb(0x4a8cff)
             case .credits: return rgb(0xc2415a)
             }
@@ -95,6 +97,7 @@ enum SettingsPages {
             case .pointer: return L("The mouse pointer and touch in games.")
             case .jit: return L("JIT lets games run fast. Madeira needs it to play.")
             case .signing: return L("When this copy of Madeira needs signing again.")
+            case .storage: return L("See what is using space, and delete games and leftovers.")
             case .saves: return L("Back up your game saves and bring them back.")
             case .drives: return L("Keep games on an external drive.")
             case .appearance: return L("The size of the Library's covers, and the touch buttons in games.")
@@ -113,6 +116,7 @@ enum SettingsPages {
             case .epic: return EpicLibrary.enabled
             case .ea: return EALibrary.enabled
             case .signing: return SigningRefresh.enabled
+            case .storage: return StorageUsage.enabled
             // One page for both (display-graphics): it shows when either part would.
             case .displayGraphics: return true   // the In games section (touch buttons, landscape) is always there
             case .memory: return LibraryView.runtimeSettingsShown
@@ -125,7 +129,7 @@ enum SettingsPages {
     /// the Stores tab, so the stores come lower down.
     static let groups: [(String?, [Page])] = [
         ("Games", [.displayGraphics, .memory, .pointer, .runtimes]),
-        ("Storage", [.saves, .drives]),
+        ("Storage", [.storage, .saves, .drives]),
         ("This device", [.jit, .signing]),
         ("Stores", [.steam, .gog, .itch, .epic, .ea]),
         ("Look", [.appearance]),
@@ -146,6 +150,7 @@ struct SettingsPageView: View {
     @AppStorage(NewLook.zoomHapticsKey) private var zoomHaptics = true
     /// Appearance › Console look (FluxLook.swift).
     @AppStorage(FluxLook.key) private var consoleLook = true
+    @AppStorage(LibraryEntry.bigPictureKey) private var bigPictureShown = false   // ml2260
     @AppStorage(NewLook.coverWidthKey) private var coverWidth: Double = 104
     @AppStorage(StockApple.artKey) private var artBehind = true
     @AppStorage(TouchControlStyle.key) private var controlStyle = "glass"
@@ -183,6 +188,7 @@ struct SettingsPageView: View {
                     case .epicSignIn: EpicSignInView()
                     case .eaSignIn: EASignInView()
                     case .dock: MadeiraDockView(start: startDock)
+                    case .storageDelete: StorageConfirmSheet()
                     }
                 }
                 // A controller's B closes it.
@@ -222,6 +228,7 @@ struct SettingsPageView: View {
         case .pointer: Section("Pointer") { LibraryPointerSettings() }
         case .jit: JITSettingsSection()
         case .signing: SigningSettingsSection()
+        case .storage: StorageSection(open: { sheet = $0 })      // StorageManager.swift (storage-screen)
         case .saves: SavesSection()
         case .drives: ExternalDrivesSection()
         case .appearance: appearance
@@ -249,7 +256,9 @@ struct SettingsPageView: View {
                 Text("Every option Madeira reads from madeira.cfg, by subsystem.")
             }
         case .logs: LogsSection(padOpen: PadSettingsRows.on ? $padLog : nil)
-        case .credits: SettingsCreditsSection()
+        case .credits:
+            AppVersionSection()           // VersionLine.swift (version-line)
+            SettingsCreditsSection()
         }
     }
 
@@ -264,6 +273,13 @@ struct SettingsPageView: View {
     @ViewBuilder private var appearance: some View {
         // The Library as a rail of covers and the picked game over the whole page (FluxLook.swift).
         // env.MADEIRA_FLUX_LOOK = 0 takes the look and this row away.
+        // ml2260: the Stores tab's Steam Big Picture row; off by default (experimental).
+        Section {
+            Toggle("Steam Big Picture", isOn: $bigPictureShown)
+                .padItem("ap-big-picture", cornerRadius: 12) { bigPictureShown.toggle() }
+        } footer: {
+            Text("Shows Steam Big Picture on the Stores tab, next to Windows Desktop. It runs Valve's Steam client in a Wine window. Experimental: it can be slow or hang.")
+        }
         if FluxLook.allowed {
             Section {
                 Toggle("Console look", isOn: $consoleLook)
@@ -335,7 +351,7 @@ struct DefaultResolutionSection: View {
                 tick += 1
             }
         } footer: {
-            Text("Used by every game that has not been given its own Resolution in its Display settings. Applies at the next launch.")
+            Text("Used by every game that has not been given its own Resolution in its Display settings, including games added later. Applies at the next launch.")
         }
     }
 }

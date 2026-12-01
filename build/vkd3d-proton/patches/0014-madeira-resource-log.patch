@@ -4,7 +4,7 @@ Madeira, 2026-11-27. LGPL-2.1-or-later like vkd3d-proton.
 
 PRAGMATA (RE Engine) on vkd3d-proton crashes after its first ResourceBarrier batch,
 looking up a 56 KB, 64 KiB-aligned buffer in a table it never fills. With every
-CheckFeatureSupport answer made identical to Madeira's D3D12 (0009/0010) the crash
+CheckFeatureSupport answer made identical to Madeira's D3D12 (0012/0013) the crash
 stays, so the difference is in what the API calls do. On Madeira's D3D12 those
 buffers are placed resources in 16 MB heaps. This logs each committed, placed and
 reserved resource (desc, heap properties or heap pointer and offset, initial state,
@@ -12,10 +12,53 @@ result, object pointer) and each heap, so the key the ml-guest-obj probe reports
 be found and compared with Madeira's "[placed]" lines. 800 resource and 200 heap lines
 at most; MADEIRA_VKD3D_RES_LOG=0 turns it off. The original functions are renamed
 *_vkd3d and called first.
-
+diff --git a/libs/vkd3d/heap.c b/libs/vkd3d/heap.c
+index 341e3e5..76442b6 100644
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -403,7 +403,7 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap, struct d3d12_device *dev
+     return S_OK;
+ }
+ 
+-HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
++static HRESULT d3d12_heap_create_vkd3d(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
+         void* host_address, struct d3d12_heap **heap)
+ {
+     struct d3d12_heap *object;
+@@ -423,3 +423,28 @@ HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *de
+     *heap = object;
+     return S_OK;
+ }
++
++/* Madeira: each heap vkd3d-proton creates, next to 0011's [vkd3d-res] lines
++ * (placed resources name the heap pointer). 200 lines at most;
++ * MADEIRA_VKD3D_RES_LOG=0 turns it off. Log only. */
++HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
++        void* host_address, struct d3d12_heap **heap)
++{
++    static LONG count;
++    static int on = -1;
++    char env[8];
++    HRESULT hr;
++    LONG n;
++
++    hr = d3d12_heap_create_vkd3d(device, desc, host_address, heap);
++    if (on < 0)
++        on = !(vkd3d_get_env_var("MADEIRA_VKD3D_RES_LOG", env, sizeof(env)) && env[0] == '0');
++    if (on && (n = InterlockedIncrement(&count)) <= 200)
++        INFO("[vkd3d-heap] #%d size %"PRIu64" type %u cpu %u pool %u align %#"PRIx64" flags %#x host %p -> %#x heap %p\n",
++                (int)n, desc ? (uint64_t)desc->SizeInBytes : 0, desc ? (unsigned int)desc->Properties.Type : 0u,
++                desc ? (unsigned int)desc->Properties.CPUPageProperty : 0u,
++                desc ? (unsigned int)desc->Properties.MemoryPoolPreference : 0u,
++                desc ? (uint64_t)desc->Alignment : 0, desc ? (unsigned int)desc->Flags : 0u,
++                host_address, (unsigned int)hr, SUCCEEDED(hr) && heap ? (void *)*heap : NULL);
++    return hr;
++}
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index ac8fbcb..efdef68 100644
 --- a/libs/vkd3d/resource.c
 +++ b/libs/vkd3d/resource.c
-@@ -3644,7 +3644,7 @@
+@@ -4374,7 +4374,7 @@ HRESULT d3d12_resource_create_borrowed(struct d3d12_device *device, const D3D12_
      return hr;
  }
  
@@ -24,8 +67,8 @@ at most; MADEIRA_VKD3D_RES_LOG=0 turns it off. The original functions are rename
          const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, D3D12_RESOURCE_STATES initial_state,
          const D3D12_CLEAR_VALUE *optimized_clear_value,
          UINT num_castable_formats, const DXGI_FORMAT *castable_formats,
-@@ -3886,7 +3886,7 @@
-     return S_OK;
+@@ -4665,7 +4665,7 @@ static bool d3d12_resource_placed_buffer_offset_ok(struct d3d12_device *device,
+     return true;
  }
  
 -HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RESOURCE_DESC1 *desc,
@@ -33,7 +76,7 @@ at most; MADEIRA_VKD3D_RES_LOG=0 turns it off. The original functions are rename
          struct d3d12_heap *heap, uint64_t heap_offset, D3D12_RESOURCE_STATES initial_state,
          const D3D12_CLEAR_VALUE *optimized_clear_value,
          UINT num_castable_formats, const DXGI_FORMAT *castable_formats,
-@@ -4095,7 +4095,7 @@
+@@ -4923,7 +4923,7 @@ fail:
      return hr;
  }
  
@@ -42,7 +85,7 @@ at most; MADEIRA_VKD3D_RES_LOG=0 turns it off. The original functions are rename
          const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES initial_state,
          const D3D12_CLEAR_VALUE *optimized_clear_value,
          UINT num_castable_formats, const DXGI_FORMAT *castable_formats,
-@@ -9197,3 +9197,91 @@
+@@ -11550,3 +11550,91 @@ void vkd3d_global_descriptor_buffer_cleanup(struct vkd3d_global_descriptor_buffe
      vkd3d_free_device_memory(device, &global_descriptor_buffer->resource.device_allocation);
      vkd3d_free_device_memory(device, &global_descriptor_buffer->sampler.device_allocation);
  }
@@ -132,45 +175,5 @@ at most; MADEIRA_VKD3D_RES_LOG=0 turns it off. The original functions are rename
 +    hr = d3d12_resource_create_reserved_vkd3d(device, desc, initial_state,
 +            optimized_clear_value, num_castable_formats, castable_formats, resource);
 +    madeira_res_log("reserved", desc, "-", initial_state, hr, SUCCEEDED(hr) && resource ? *resource : NULL);
-+    return hr;
-+}
---- a/libs/vkd3d/heap.c
-+++ b/libs/vkd3d/heap.c
-@@ -369,7 +369,7 @@
-     return S_OK;
- }
- 
--HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
-+static HRESULT d3d12_heap_create_vkd3d(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
-         void* host_address, struct d3d12_heap **heap)
- {
-     struct d3d12_heap *object;
-@@ -389,3 +389,28 @@
-     *heap = object;
-     return S_OK;
- }
-+
-+/* Madeira: each heap vkd3d-proton creates, next to 0011's [vkd3d-res] lines
-+ * (placed resources name the heap pointer). 200 lines at most;
-+ * MADEIRA_VKD3D_RES_LOG=0 turns it off. Log only. */
-+HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
-+        void* host_address, struct d3d12_heap **heap)
-+{
-+    static LONG count;
-+    static int on = -1;
-+    char env[8];
-+    HRESULT hr;
-+    LONG n;
-+
-+    hr = d3d12_heap_create_vkd3d(device, desc, host_address, heap);
-+    if (on < 0)
-+        on = !(vkd3d_get_env_var("MADEIRA_VKD3D_RES_LOG", env, sizeof(env)) && env[0] == '0');
-+    if (on && (n = InterlockedIncrement(&count)) <= 200)
-+        INFO("[vkd3d-heap] #%d size %"PRIu64" type %u cpu %u pool %u align %#"PRIx64" flags %#x host %p -> %#x heap %p\n",
-+                (int)n, desc ? (uint64_t)desc->SizeInBytes : 0, desc ? (unsigned int)desc->Properties.Type : 0u,
-+                desc ? (unsigned int)desc->Properties.CPUPageProperty : 0u,
-+                desc ? (unsigned int)desc->Properties.MemoryPoolPreference : 0u,
-+                desc ? (uint64_t)desc->Alignment : 0, desc ? (unsigned int)desc->Flags : 0u,
-+                host_address, (unsigned int)hr, SUCCEEDED(hr) && heap ? (void *)*heap : NULL);
 +    return hr;
 +}

@@ -1097,6 +1097,23 @@ int* CDECL __processing_throw(void)
 } while(0)
 
 LONG __C_ExecuteExceptionFilter( EXCEPTION_POINTERS *ptrs, void *frame, PEXCEPTION_FILTER filter, BYTE *nonvolatile );
+
+/* An unwind to target stops at a scope when the target is inside the same __try:
+ * in this record or in another one with the same handler and jump target (clang
+ * splits one __try into several records), or when the target is this __except. */
+static BOOL unwind_target_reached( const SCOPE_TABLE *table, unsigned int index, ULONG_PTR target )
+{
+    unsigned int i;
+
+    for (i = 0; i < table->Count; i++)
+    {
+        if (target < table->ScopeRecord[i].BeginAddress) continue;
+        if (target >= table->ScopeRecord[i].EndAddress) continue;
+        if (table->ScopeRecord[i].JumpTarget == table->ScopeRecord[index].JumpTarget &&
+            table->ScopeRecord[i].HandlerAddress == table->ScopeRecord[index].HandlerAddress) return TRUE;
+    }
+    return table->ScopeRecord[index].JumpTarget && target == table->ScopeRecord[index].JumpTarget;
+}
 #endif
 
 #if defined(__aarch64__)  || defined(__arm64ec__)
@@ -1126,14 +1143,13 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
+                unwind_target_reached( table, i, dispatch->TargetPc - base ))
             {
                 break;
             }
+            if (table->ScopeRecord[i].JumpTarget) continue;
             handler = (void *)(base + table->ScopeRecord[i].HandlerAddress);
             dispatch->ScopeIndex = i + 1;
             TRACE_(unwind)( "scope %u calling __finally %p frame %p\n", i, handler, frame );
@@ -1204,14 +1220,13 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
+                unwind_target_reached( table, i, dispatch->TargetPc - base ))
             {
                 break;
             }
+            if (table->ScopeRecord[i].JumpTarget) continue;
             handler = (void *)(base + table->ScopeRecord[i].HandlerAddress);
             dispatch->ScopeIndex = i + 1;
             TRACE_(unwind)( "scope %u calling __finally %p frame %p\n", i, handler, frame );
@@ -1281,15 +1296,13 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
-                dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
-                dispatch->TargetIp < base + table->ScopeRecord[i].EndAddress)
+                unwind_target_reached( table, i, dispatch->TargetIp - base ))
             {
                 break;
             }
-            else
+            else if (!table->ScopeRecord[i].JumpTarget)
             {
                 PTERMINATION_HANDLER handler = (void *)(base + table->ScopeRecord[i].HandlerAddress);
                 dispatch->ScopeIndex = i + 1;

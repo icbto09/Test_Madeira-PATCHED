@@ -10,12 +10,11 @@ crashed in AcquireSRWLockExclusive (PRAGMATA, vkd3d-proton 2.14.1, after the
 display queries that precede its swapchain). The override now leaves
 TiledResourcesTier at the driver's own value when sparseBinding is missing, with
 an INFO line; everything else the override claims is unchanged.
-
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index bf8aabf..abda26d 100644
+index 15b8638..78e5e52 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -8576,6 +8576,7 @@ static void d3d12_device_caps_override_application(struct d3d12_device *device)
+@@ -10079,6 +10079,7 @@ static void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
  
  static void d3d12_device_caps_override(struct d3d12_device *device)
  {
@@ -23,7 +22,7 @@ index bf8aabf..abda26d 100644
      D3D_FEATURE_LEVEL fl_override = (D3D_FEATURE_LEVEL)0;
      struct d3d12_caps *caps = &device->d3d12_caps;
      char fl_string[VKD3D_PATH_MAX];
-@@ -8613,6 +8614,8 @@ static void d3d12_device_caps_override(struct d3d12_device *device)
+@@ -10116,6 +10117,8 @@ static void d3d12_device_caps_override(struct d3d12_device *device)
          return;
      }
  
@@ -32,7 +31,7 @@ index bf8aabf..abda26d 100644
      if (fl_override >= D3D_FEATURE_LEVEL_11_1)
          caps->options.OutputMergerLogicOp = TRUE;
  
-@@ -8642,6 +8645,17 @@ static void d3d12_device_caps_override(struct d3d12_device *device)
+@@ -10145,6 +10148,17 @@ static void d3d12_device_caps_override(struct d3d12_device *device)
          caps->options7.SamplerFeedbackTier = max(caps->options7.SamplerFeedbackTier, D3D12_SAMPLER_FEEDBACK_TIER_1_0);
      }
  

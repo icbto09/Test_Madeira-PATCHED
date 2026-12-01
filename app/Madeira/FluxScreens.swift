@@ -118,6 +118,10 @@ struct FluxStoresRoot<Classic: View>: View {
     let open: (LibraryEntry) -> Void
     let add: () -> Void
     let desktop: () -> Void
+    /// ml2260: opens Steam Big Picture's page; nil leaves the row out.
+    var bigPicture: (() -> Void)? = nil
+    /// ml2260: observed, so toggling Settings > Appearance > Steam Big Picture updates this page at once.
+    @AppStorage(LibraryEntry.bigPictureKey) private var bigPictureOn = false
     @ViewBuilder var classic: () -> Classic
     @AppStorage(FluxLook.key) private var consoleLook = true
     /// The store on the stage, kept between visits. Empty or a store that is off: the first one.
@@ -171,6 +175,13 @@ struct FluxStoresRoot<Classic: View>: View {
             FluxRailRow(id: "fx-st-desktop", title: L("Windows Desktop"), note: L("Run installers and other Windows programs."),
                         picked: false, action: desktop) {
                 NewLookBadge(symbol: "desktopcomputer", color: Color(uiColor: .systemGray))
+            }
+            // ml2260: Steam Big Picture beside the desktop.
+            if let bigPicture, bigPictureOn, LibraryEntry.steamClientInstalled {
+                FluxRailRow(id: "fx-st-big-picture", title: L("Steam Big Picture"), note: L("Valve's gamepad screen: your Steam library, friends and settings."),
+                            picked: false, action: bigPicture) {
+                    NewLookBadge(symbol: "gamecontroller", color: Color(uiColor: .systemBlue))
+                }
             }
         } stage: {
             if let picked {

@@ -21,6 +21,7 @@ presets = (app / 'TouchControlPresets.swift').read_text()
 hw = (app / 'HardwareInput.swift').read_text()
 
 actions = content[content.index('enum ControlAction: Codable'):content.index('final class TouchControlsModel')]
+actions = actions.split('enum ButtonStyleOptions', 1)[0]   # 0.2.101: SwiftUI colours, not part of the layout core
 pure_touch = touch.split('// MARK: - Pure touch state', 1)[1].split('// MARK: - UIKit touch lifetime', 1)[0]
 pure_touch = pure_touch[pure_touch.index('struct GamepadSample'):]
 pure = presets.split('// MARK: - Pure preset state', 1)[1].split('// MARK: - Persistence', 1)[0]
@@ -110,6 +111,8 @@ print("PASS: mouse options and the WASD keyboard layout")
 with tempfile.TemporaryDirectory(prefix='madeira-mouse-') as tmp:
     src, exe = Path(tmp) / 'main.swift', Path(tmp) / 'check'
     header = 'import Foundation\n#if canImport(CoreGraphics)\nimport CoreGraphics\n#endif\n'
+    # 0.2.101: stick-threshold's switch lives on the UIKit zone view, which the host does not compile
+    header += 'enum GestureZoneView { static var thresholdEnabled: Bool { true } }\n'
     src.write_text(header + actions + pure_touch + pure + button + tuning + tests)
     subprocess.run([os.environ.get('SWIFTC', 'swiftc'), str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

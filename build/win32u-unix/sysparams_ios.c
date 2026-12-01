@@ -3838,7 +3838,7 @@ RECT get_primary_monitor_rect( struct ratio dpi )
 }
 
 #ifdef WINE_IOS
-/* iOS-Madeira: env.MADEIRA_VDCFG_PATH = 1 (default off).
+/* iOS-Madeira: env.MADEIRA_VDCFG_PATH (default on since ml-erE115; 0 = off, as before).
  *
  * GetDisplayConfigBufferSizes counts every ACTIVE monitor, and the virtual monitor (this port's only one; it has no
  * source) is active, so it answers "1 path, 2 modes". QueryDisplayConfig skips a monitor without a source and answers
@@ -3854,10 +3854,14 @@ static int ios_vdcfg_path_enabled(void)
     if (on < 0)
     {
         const char *e = getenv( "MADEIRA_VDCFG_PATH" );
-        on = e && (!strcmp( e, "1" ) || !strcasecmp( e, "on" ) || !strcasecmp( e, "true" ) || !strcasecmp( e, "yes" ));
+        /* ml-erE115: on unless set to 0 (also off/false/no): the two answers no longer disagree by default
+         * (R.E.P.O. logged [vdcfg-mismatch] 0 paths after the sizes call said 1). "1" or unset: on. */
+        on = !(e && (!strcmp( e, "0" ) || !strcasecmp( e, "off" ) || !strcasecmp( e, "false" ) || !strcasecmp( e, "no" )));
         if (on)
-            dprintf( 2, "[vdcfg] MADEIRA_VDCFG_PATH=1: QueryDisplayConfig lists the virtual monitor's path (the count "
-                     "GetDisplayConfigBufferSizes gives)\n" );
+            dprintf( 2, "[vdcfg] ml-erE115 MADEIRA_VDCFG_PATH=%s: QueryDisplayConfig lists the virtual monitor's path (the count "
+                     "GetDisplayConfigBufferSizes gives)\n", e && *e ? e : "unset (default on)" );
+        else
+            dprintf( 2, "[vdcfg] ml-erE115 MADEIRA_VDCFG_PATH=0: QueryDisplayConfig skips the virtual monitor, as before\n" );
     }
     return on;
 }
@@ -4295,9 +4299,12 @@ done:
             dprintf( 2, "[vdcfg-mismatch] QueryDisplayConfig flags=%#x answered success with 0 paths 0 modes (room for %u paths "
                      "%u modes offered; %u monitor(s) without a source skipped) after GetDisplayConfigBufferSizes said %u paths "
                      "%u modes: a program that trusts the sizes call and reads the result finds no monitor; "
-                     "env.MADEIRA_VDCFG_PATH = 1 lists the virtual monitor's path\n",
+                     "%s\n",
                      (unsigned)flags, (unsigned)offered_paths, (unsigned)offered_modes, (unsigned)skipped,
-                     (unsigned)ios_vdcfg_sizes_paths, (unsigned)ios_vdcfg_sizes_modes );
+                     (unsigned)ios_vdcfg_sizes_paths, (unsigned)ios_vdcfg_sizes_modes,
+                     /* ml-erE115: the key is on by default now */
+                     ios_vdcfg_path_enabled() ? "MADEIRA_VDCFG_PATH is on, yet no path was listed (ml-erE115)"
+                                              : "env.MADEIRA_VDCFG_PATH = 0 is set; without it the virtual monitor's path is listed (ml-erE115)" );
     }
 #endif
     return ret;

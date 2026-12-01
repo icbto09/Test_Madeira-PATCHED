@@ -32,6 +32,29 @@ enum RunBadge {
     static var autoWhy: UUID?
     /// The game page should open Get Help once it is up (a cover's context menu).
     static var autoHelp: UUID?
+
+    /// (badge-after-stop) The rating comes from test runs, not from this device's last run, so right
+    /// after a crash the pill still said "Runs well". A game that stopped by itself on its last run
+    /// says "Stopped last time" until it runs well here again (a window showed, and no crash).
+    /// env.MADEIRA_BADGE_AFTER_STOP = 0 always shows the rating.
+    static let afterStopEnabled = MadeiraConfig.flag("MADEIRA_BADGE_AFTER_STOP")
+    private static let stoppedKey = "madeiraLastRunStopped"
+
+    /// From LogTrail's [game-end]: true when the run stopped by itself, false when it ran well,
+    /// nil when it says nothing (the player quit before a window showed).
+    static func lastRun(windowsPath: String?, stopped: Bool?) {
+        guard afterStopEnabled, let windowsPath, !windowsPath.isEmpty, let stopped else { return }
+        let key = windowsPath.lowercased()
+        var map = UserDefaults.standard.dictionary(forKey: stoppedKey) as? [String: Double] ?? [:]
+        if stopped { map[key] = Date().timeIntervalSince1970 } else { map[key] = nil }
+        UserDefaults.standard.set(map, forKey: stoppedKey)
+    }
+
+    static func stoppedLastTime(_ entry: LibraryEntry) -> Bool {
+        guard afterStopEnabled, !entry.windowsPath.isEmpty else { return false }
+        let map = UserDefaults.standard.dictionary(forKey: stoppedKey) as? [String: Double] ?? [:]
+        return map[entry.windowsPath.lowercased()] != nil
+    }
 }
 
 enum GridLibrary {
@@ -156,6 +179,12 @@ struct RunStatus {
 enum RunStatusStore {
     /// Read once, at first use. A missing or broken file: every game is Not tested yet.
     static let file: RunStatusFile? = {
+        let bundled = bundledFile()
+        // (remote-run-status) signed newer ratings from the Get Help server, when kept and not older (RemoteRunStatus.swift)
+        return RemoteRunStatus.newerThan(bundled) ?? bundled
+    }()
+
+    private static func bundledFile() -> RunStatusFile? {
         guard let url = Bundle.main.url(forResource: "run-status", withExtension: "json"),
               let data = try? Data(contentsOf: url) else {
             LogStore.shared.log("[run-badge] run-status.json missing: every game is Not tested yet")
@@ -169,7 +198,7 @@ enum RunStatusStore {
             LogStore.shared.log("[run-badge] run-status.json unreadable: \(error)")
             return nil
         }
-    }()
+    }
 
     private static let index: [String: RunStatusFile.Game] = {
         var map: [String: RunStatusFile.Game] = [:]
@@ -255,11 +284,18 @@ struct RunStatusPill: View {
     let why: () -> Void
     var body: some View {
         let status = RunStatusStore.status(entry)
+        let stopped = RunBadge.stoppedLastTime(entry)
         Button(action: why) {
             HStack(spacing: 6) {
-                Image(systemName: status.tier.symbol).foregroundStyle(status.tier.color)
-                Text(status.tier.word).fontWeight(.semibold)
-                if let result = status.result, result.device != "unknown" {
+                if stopped {
+                    // (badge-after-stop) This device's last run beats the tested rating until it runs well again.
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(L("Stopped last time")).fontWeight(.semibold)
+                } else {
+                    Image(systemName: status.tier.symbol).foregroundStyle(status.tier.color)
+                    Text(status.tier.word).fontWeight(.semibold)
+                }
+                if !stopped, let result = status.result, result.device != "unknown" {
                     Text("· " + L(result.device)).foregroundStyle(.secondary)
                 }
                 if status.retest {
@@ -277,7 +313,7 @@ struct RunStatusPill: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(status.tier.word + ". " + L("Why this rating"))
+        .accessibilityLabel((stopped ? L("Stopped last time") : status.tier.word) + ". " + L("Why this rating"))
         .accessibilityValue(status.retest ? L("Retest suggested") : "")
         .accessibilityHint(L("Shows why this game has this rating"))
         .padItem(padID, when: pad, capsule: true, press: why)
@@ -488,6 +524,8 @@ struct FluxGridPage: View {
     @AppStorage(StockApple.artKey) private var artSetting = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.newLookHintsInset) private var hintsInset
+    /// Select and Uninstall (NewLook.swift, LibrarySelect). env.MADEIRA_LIBRARY_SELECT = 0: as in 0.2.180.
+    @ObservedObject private var select = LibrarySelect.shared
 
     enum StoreFilter: String, CaseIterable {
         case all, steam, epic, gog, other
@@ -517,7 +555,7 @@ struct FluxGridPage: View {
     /// (Cameron, Nov 22: "it doesn't show last played"). iPhone, under All, once a game was played;
     /// an iPad keeps the picked game's header instead. Its game is not in the grid too (Nov 11).
     private var banner: LibraryReadyGame? {
-        guard StockApple.stage2, filter == .all, UIDevice.current.userInterfaceIdiom != .pad,
+        guard !select.selecting, StockApple.stage2, filter == .all, UIDevice.current.userInterfaceIdiom != .pad,
               let first = games.first, first.played != nil else { return nil }
         return first
     }
@@ -586,6 +624,7 @@ struct FluxGridPage: View {
                                      : String(format: L("No %@ games installed. Pick All to see every game."), filter.name))
                                     .font(.subheadline).foregroundStyle(.secondary).padding(.top, 8)
                             }
+                            if select.selecting { LibrarySelectBar(games: shown) }
                             grid(columns: columns)
                         }
                         .padding(.horizontal, side)
@@ -623,6 +662,7 @@ struct FluxGridPage: View {
             }
         }
         .onDisappear { PadHighlight.shared.removeGrid("library") }
+        .librarySelectHost()
         // Back on the Library: a hand-off to a game page that never opened is dropped, so it
         // cannot pop up on a later visit.
         .onAppear { RunBadge.autoWhy = nil; RunBadge.autoHelp = nil }
@@ -633,9 +673,23 @@ struct FluxGridPage: View {
             let id = String(focus.dropFirst(2))
             if id != pickedID, games.contains(where: { $0.id == id }) { pick(id) }
         }
+        // (stopped-smart) The "<game> Stopped" box names a game: it goes on the stage behind the box.
+        .onReceive(GetHelpCenter.shared.$focus) { _ in stageStoppedGame() }
+        .onAppear { stageStoppedGame() }
         .onChange(of: games.map(\.id)) { _, ids in
             if let pickedID, !ids.contains(pickedID) { self.pickedID = nil }
         }
+    }
+
+    /// (stopped-smart) Puts the game of the "Stopped" box on the stage (once; the player's own pick wins after).
+    private func stageStoppedGame() {
+        guard GetHelp.stoppedSmart, let stop = GetHelpCenter.shared.focus else { return }
+        let found = games.first { $0.entry.windowsPath == stop.path && !stop.path.isEmpty } ?? games.first { $0.entry.title == stop.title }
+        guard let found else { return }
+        _ = GetHelpCenter.shared.takeFocus()
+        // A store filter that hides it is set back to All.
+        if !shown.contains(where: { $0.id == found.id }) { filterRaw = StoreFilter.all.rawValue }
+        if found.id != pickedID { pick(found.id) }
     }
 
     private func pick(_ id: String) {
@@ -746,6 +800,7 @@ struct FluxGridPage: View {
             ForEach(shown, id: \.padID) { game in
                 let on = game.id == current
                 Button {
+                    if select.tapped(game) { return }
                     if PressToPlay.enabled { play(game.entry) }
                     else if on { open(game.entry) }
                     else {
@@ -759,12 +814,13 @@ struct FluxGridPage: View {
                 // (stock-apple-stage2) Touch and hold lifts the cover with its own rounded corners, not
                 // the square around them. Off: no preview shape, as in 0.2.87.
                 .modifier(StockApplePreviewShape())
-                .contextMenu { menu(game) }
+                .librarySelectMark(game)
+                .contextMenu { if !select.selecting { menu(game) } }
                 // A plays; Menu and (press to play) Y open the game's page; X (press to play) changes the filter.
                 .padItem(game.padID, cornerRadius: 12, grid: "library",
-                         play: PressToPlay.enabled ? { nextFilter() } : { play(game.entry) },
-                         menu: { open(game.entry) },
-                         alt: PressToPlay.enabled ? { open(game.entry) } : nil) { play(game.entry) }
+                         play: PressToPlay.enabled ? { nextFilter() } : { if !select.selecting { play(game.entry) } },
+                         menu: { if !select.selecting { open(game.entry) } },
+                         alt: PressToPlay.enabled ? { open(game.entry) } : nil) { select.tapped(game) ? () : play(game.entry) }
             }
         }
         .padding(.vertical, 4)
@@ -772,6 +828,9 @@ struct FluxGridPage: View {
 
     @ViewBuilder private func menu(_ game: LibraryReadyGame) -> some View {
         Button { play(game.entry) } label: { Label("Play", systemImage: "play.fill") }
+        if select.active, let row = StorageModel.libraryRow(for: game.entry) {
+            Button(role: .destructive) { select.ask([row]) } label: { Label(L("Uninstall"), systemImage: "trash") }
+        }
         Button { open(game.entry) } label: {
             Label(PressToPlay.enabled && !StockApple.on ? L("Edit game") : L("Game Page"), systemImage: PressToPlay.enabled && !StockApple.on ? "pencil" : "info.circle")
         }

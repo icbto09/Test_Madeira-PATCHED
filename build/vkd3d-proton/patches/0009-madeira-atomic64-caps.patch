@@ -11,12 +11,11 @@ AtomicInt64OnTypedResourceSupported / AtomicInt64OnGroupSharedSupported read TRU
 INFO line giving the driver's own values. Off by default. Madeira's own D3D12 already
 answers TRUE here. A shader that actually uses a 64-bit atomic then passes vkd3d's own
 check and may fail at pipeline creation instead.
-
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index bf8aabf..bff8bc4 100644
+index 3f8a7d3..15b8638 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -8152,6 +8152,27 @@ static void d3d12_device_caps_init_feature_options11(struct d3d12_device *device
+@@ -9578,6 +9578,27 @@ static void d3d12_device_caps_init_feature_options11(struct d3d12_device *device
      options11->AtomicInt64OnDescriptorHeapResourceSupported =
              device->device_info.vulkan_1_2_features.shaderBufferInt64Atomics &&
              device->device_info.properties2.properties.limits.minStorageBufferOffsetAlignment <= 16;

@@ -36,6 +36,14 @@
 
 extern int ds_hel_buflen;
 
+/* Playport: device periods the mixer keeps queued (Wine's own is 3); primary.c.
+ * Six in i386 programs, the scope tested in Half-Life 2. */
+#ifdef __i386__
+#define DSOUND_AHEAD_PERIODS 6
+#else
+#define DSOUND_AHEAD_PERIODS 3
+#endif
+
 /*****************************************************************************
  * Predeclare the interface implementation structures
  */

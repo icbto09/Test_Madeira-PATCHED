@@ -12,11 +12,12 @@ MADEIRA_VKD3D_UMA=0 reports UMA and CacheCoherentUMA FALSE; MADEIRA_VKD3D_TILE_B
 reports TileBasedRenderer TRUE. Only the answers change. The first query logs one INFO
 line with the reported and the driver's values, which also shows whether the game
 asks at all. Off by default.
-
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 78e5e52..2ce3acf 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -4190,6 +4190,33 @@
-     return S_OK;
+@@ -4660,6 +4660,33 @@ static bool d3d12_barrier_layout_is_supported(D3D12_COMMAND_LIST_TYPE type, D3D1
+     return true;
  }
  
 +/* Madeira: ARCHITECTURE(1) answers the game may need to see as on a discrete GPU.
@@ -49,7 +50,7 @@ asks at all. Off by default.
  static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(d3d12_device_iface *iface,
          D3D12_FEATURE feature, void *feature_data, UINT feature_data_size)
  {
-@@ -4253,6 +4280,7 @@
+@@ -4723,6 +4750,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(d3d12_device_i
  
              data->UMA = d3d12_device_is_uma(device, &coherent);
              data->CacheCoherentUMA = data->UMA ? coherent : FALSE;
@@ -57,7 +58,7 @@ asks at all. Off by default.
  
              TRACE("Tile based renderer %#x, UMA %#x, cache coherent UMA %#x.\n",
                      data->TileBasedRenderer, data->UMA, data->CacheCoherentUMA);
-@@ -4472,6 +4500,7 @@
+@@ -4942,6 +4970,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(d3d12_device_i
              data->UMA = d3d12_device_is_uma(device, &coherent);
              data->CacheCoherentUMA = data->UMA ? coherent : FALSE;
              data->IsolatedMMU = TRUE; /* Appears to be true Windows drivers */

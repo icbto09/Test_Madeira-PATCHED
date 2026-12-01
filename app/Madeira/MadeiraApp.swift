@@ -24,6 +24,10 @@ struct MadeiraApp: App {
     init() {
         // (kill-list) switches the team turned off for this build, from the signed kept file; before anything reads a switch.
         KillList.apply()
+        // (dock-eac-offline-2) the Dock "Steam starts" default for Easy Anti-Cheat games; off: env.MADEIRA_DOCK_START_EAC_OFFLINE = 0.
+        DockStartProgram.eacOfflineEnabled = { MadeiraConfig.flag("MADEIRA_DOCK_START_EAC_OFFLINE") }
+        // (dock-eac-entry-1) Halo MCC: Dock asks Steam for the game's own no-EAC launch entry; off: env.MADEIRA_DOCK_EAC_ENTRY = 0.
+        DockStartProgram.eacEntryEnabled = { MadeiraConfig.flag("MADEIRA_DOCK_EAC_ENTRY") }
         // (stock-apple-stage3) Its log line, and a new install's Library defaults (never over a set value).
         StockApple.stage3Start()
         // [main-stack-move] crash guard (JITAllocator.c): still alive a few seconds after opening, so the
@@ -76,12 +80,15 @@ struct MadeiraApp: App {
                     GetHelpUpload.resendLate()                    // (late-zip) Get Help zips Madeira closed before sending (GetHelpView.swift)
                     SharedConfigs.refresh()                       // (shared-configs) approved settings from other players (SharedConfigs.swift)
                     RemoteRecs.refresh()                          // (remote-recs) newest game lists from the Get Help server (RemoteRecs.swift)
+                    RemoteRunStatus.refresh()                     // (remote-run-status) newest "Will it run?" ratings (RemoteRunStatus.swift)
                     KillList.refresh()                            // (kill-list) newest signed list of switches to keep off (KillList.swift)
+                    IPadTestHooks.exportAtStart()                 // (ipad-test-hooks) iPad test build only (SavesAndShortcuts.swift)
                 }
                 // madeira://jit-network/... (the Madeira JIT shortcut returning, JITNetwork.swift),
                 // else a shared game setup (a .madeirasetup file or madeira://setup?d=..., GameSetupShare.swift),
                 // else madeira://play?exe=... (Home Screen shortcuts, SavesAndShortcuts.swift).
                 .onOpenURL { url in
+                    if IPadTestHooks.handle(url) { return }   // (ipad-test-hooks) iPad test build only
                     if JITNetworkShortcut.shared.handle(url) || GameSetupInbox.shared.handle(url) { return }
                     ShortcutRouter.shared.handle(url)
                 }
@@ -333,6 +340,7 @@ enum GameOrientation {
         guard mask != .allButUpsideDown else { return }
         mask = .allButUpsideDown
         apply(.allButUpsideDown)
+        TouchControlsHost.refreshOrientationLock()   // let go of the landscape lock
     }
 
     @MainActor private static func apply(_ target: UIInterfaceOrientationMask) {
@@ -343,6 +351,18 @@ enum GameOrientation {
             guard target == .landscape else { continue }
             ws.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { error in
                 fputs("[orientation] rotation not done: \(error.localizedDescription)\n", stderr)
+            }
+        }
+        // The rotation lands a moment later and may post no device-orientation notification:
+        // re-frame the controls window once it has settled (and again, in case it was slow).
+        if target == .landscape, TouchControlsHost.followsScene {
+            for delay in [0.35, 1.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    guard mask == .landscape else { return }   // the game already ended
+                    TouchControlsHost.attach()
+                    TouchControlsHost.refreshOrientationLock()
+                    fputs("[orientation] controls window re-framed after rotation (\(delay) s)\n", stderr)
+                }
             }
         }
     }

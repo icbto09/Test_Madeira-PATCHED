@@ -10,20 +10,22 @@ E_OUTOFMEMORY)" during shader compilation.
 
 This is junminlee2004's geometry shader work, merged upstream after the 26.3
 branch point (https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44786),
-as one diff against 26.3.1 with Madeira's patches 0001-0010 applied:
+as one diff against 26.3.1 with Madeira's patches 0001-0034 applied:
   kk: Add exact-thread indirect compute dispatch
   kk: Implement geometry shaders with poly (GS runs as compute through the
       common poly library, like tessellation already does)
   kk: Draw adjacency topologies without a geometry shader
   kk: Advertise geometryShader
-The only change from the upstream commits: the pre-render compute loop calls
-kk_compile_compute_pipeline_impl, as 0008 (compile timing) already made it.
+Changes from the upstream commits: the pre-render compute loop calls
+kk_compile_compute_pipeline_impl, as 0008 (compile timing) already made it, and the
+new kk_compile_msl() carries 0014's workaround-21 msl_optimize_nir arguments and 0019's
+iOS 27 workaround-6 rule, which 0014/0019 put in kk_compile_shader's old tail.
 All four commits apply cleanly to plain 26.3.1; the nir intrinsics and poly
 library code they use are in 26.3.1.
 
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/bridge/mtl_encoder.h gsB/src/kosmickrisp/bridge/mtl_encoder.h
---- a/src/kosmickrisp/bridge/mtl_encoder.h	2026-11-30 22:40:06.787188664 -0800
-+++ b/src/kosmickrisp/bridge/mtl_encoder.h	2026-11-30 22:40:06.893126248 -0800
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
+--- a/src/kosmickrisp/bridge/mtl_encoder.h	2026-11-30 23:04:47.176344950 -0800
++++ b/src/kosmickrisp/bridge/mtl_encoder.h	2026-11-30 23:04:14.866864504 -0800
 @@ -71,6 +71,9 @@
  void mtl_dispatch_threadgroups_with_indirect_buffer(
     mtl_compute_encoder *encoder, uint64_t addr, struct mtl_size local_size);
@@ -34,9 +36,9 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/bridge/mtl_encoder.h gsB/src/kosm
  /* MTLRenderEncoder */
  mtl_render_encoder *mtl_new_render_command_encoder_with_descriptor(
     mtl_command_buffer *command_buffer, mtl_render_pass_descriptor *descriptor);
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/bridge/mtl_encoder.m gsB/src/kosmickrisp/bridge/mtl_encoder.m
---- a/src/kosmickrisp/bridge/mtl_encoder.m	2026-11-30 22:40:06.787188664 -0800
-+++ b/src/kosmickrisp/bridge/mtl_encoder.m	2026-11-30 22:40:06.893175848 -0800
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+--- a/src/kosmickrisp/bridge/mtl_encoder.m	2026-11-30 23:04:47.176362291 -0800
++++ b/src/kosmickrisp/bridge/mtl_encoder.m	2026-11-30 23:04:14.866998622 -0800
 @@ -264,6 +264,16 @@
     }
  }
@@ -54,9 +56,9 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/bridge/mtl_encoder.m gsB/src/kosm
  /* MTLRenderEncoder */
  
  /* Encoder commands */
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/bridge/stubs/mtl_encoder.c gsB/src/kosmickrisp/bridge/stubs/mtl_encoder.c
---- a/src/kosmickrisp/bridge/stubs/mtl_encoder.c	2026-11-30 22:40:06.787188664 -0800
-+++ b/src/kosmickrisp/bridge/stubs/mtl_encoder.c	2026-11-30 22:40:06.893175848 -0800
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_encoder.c b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
+--- a/src/kosmickrisp/bridge/stubs/mtl_encoder.c	2026-11-30 23:04:47.176903844 -0800
++++ b/src/kosmickrisp/bridge/stubs/mtl_encoder.c	2026-11-30 23:04:14.867102299 -0800
 @@ -124,6 +124,12 @@
  {
  }
@@ -70,9 +72,9 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/bridge/stubs/mtl_encoder.c gsB/sr
  /* MTLRenderEncoder */
  mtl_render_encoder *
  mtl_new_render_command_encoder_with_descriptor(
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/bridge/vk_to_mtl_map.c gsB/src/kosmickrisp/bridge/vk_to_mtl_map.c
---- a/src/kosmickrisp/bridge/vk_to_mtl_map.c	2026-11-30 22:40:06.787188664 -0800
-+++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c	2026-11-30 22:40:06.902367741 -0800
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.c b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.c	2026-11-30 23:04:47.176389078 -0800
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c	2026-11-30 23:04:14.867179024 -0800
 @@ -70,10 +70,15 @@
        return MTL_PRIMITIVE_TOPOLOGY_CLASS_POINT;
     case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
@@ -89,9 +91,9 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/bridge/vk_to_mtl_map.c gsB/src/ko
  #pragma GCC diagnostic push
  #pragma GCC diagnostic ignored "-Wswitch"
     case VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA:
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/libkk/kk_draws.cl gsB/src/kosmickrisp/libkk/kk_draws.cl
---- a/src/kosmickrisp/libkk/kk_draws.cl	2026-11-30 22:40:06.791188664 -0800
-+++ b/src/kosmickrisp/libkk/kk_draws.cl	2026-11-30 22:40:06.902367741 -0800
+diff --git a/src/kosmickrisp/libkk/kk_draws.cl b/src/kosmickrisp/libkk/kk_draws.cl
+--- a/src/kosmickrisp/libkk/kk_draws.cl	2026-11-30 23:04:47.177537682 -0800
++++ b/src/kosmickrisp/libkk/kk_draws.cl	2026-11-30 23:04:14.867261388 -0800
 @@ -88,3 +88,64 @@
                          index_buffer_size_el, in_el_size_B, out_el_size_B,
                          restart_index, flatshade_first, true, mode, scratch);
@@ -157,9 +159,9 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/libkk/kk_draws.cl gsB/src/kosmick
 +   if (tid == 0)
 +      out_draw[0] = prims * out_per_prim;
 +}
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/libkk/kk_geometry.cl gsB/src/kosmickrisp/libkk/kk_geometry.cl
---- a/src/kosmickrisp/libkk/kk_geometry.cl	2026-11-30 22:40:06.791188664 -0800
-+++ b/src/kosmickrisp/libkk/kk_geometry.cl	2026-11-30 22:40:06.898556594 -0800
+diff --git a/src/kosmickrisp/libkk/kk_geometry.cl b/src/kosmickrisp/libkk/kk_geometry.cl
+--- a/src/kosmickrisp/libkk/kk_geometry.cl	2026-11-30 23:04:47.177522910 -0800
++++ b/src/kosmickrisp/libkk/kk_geometry.cl	2026-11-30 23:04:14.867348573 -0800
 @@ -42,3 +42,18 @@
     desc[3] = 0;                  /* index_bias */
     desc[4] = 0;                  /* start_instance */
@@ -179,9 +181,9 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/libkk/kk_geometry.cl gsB/src/kosm
 +                          index_size_B, index_buffer_range_el, prim,
 +                          false /* is_prefix_summing */, max_indices, shape);
 +}
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_buffer.h gsB/src/kosmickrisp/vulkan/kk_cmd_buffer.h
---- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h	2026-11-30 22:40:06.791188664 -0800
-+++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h	2026-11-30 22:40:06.898556594 -0800
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h	2026-11-30 23:04:47.178776092 -0800
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h	2026-11-30 23:04:14.867435910 -0800
 @@ -87,6 +87,12 @@
  
     uint64_t base_vertex_addr;
@@ -209,7 +211,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_buffer.h gsB/src/ko
     /* Needed by vk_command_buffer::dynamic_graphics_state */
     struct vk_vertex_input_state _dynamic_vi;
     struct vk_sample_locations_state _dynamic_sl;
-@@ -352,6 +365,8 @@
+@@ -357,6 +370,8 @@
  enum kk_grid_mode {
     KK_GRID_DIRECT = 0u,
     KK_GRID_INDIRECT,
@@ -218,7 +220,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_buffer.h gsB/src/ko
  };
  struct kk_grid {
     enum kk_grid_mode mode;
-@@ -391,10 +406,19 @@
+@@ -396,10 +411,19 @@
     };
  }
  
@@ -239,9 +241,9 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_buffer.h gsB/src/ko
  }
  
  void kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosmickrisp/vulkan/kk_cmd_draw.c
---- a/src/kosmickrisp/vulkan/kk_cmd_draw.c	2026-11-30 22:40:06.791188664 -0800
-+++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c	2026-11-30 22:40:06.902367741 -0800
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c	2026-11-30 23:04:47.178847099 -0800
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c	2026-11-30 23:04:14.867633391 -0800
 @@ -833,19 +833,16 @@
     }
  }
@@ -418,7 +420,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
        if (gfx->is_cull_front_and_back) {
           set_empty_scissor(enc);
        } else {
-@@ -1545,13 +1625,28 @@
+@@ -1548,13 +1628,28 @@
     return true;
  }
  
@@ -449,7 +451,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
     if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
        return false;
  
-@@ -1583,18 +1678,43 @@
+@@ -1586,18 +1681,43 @@
     libkk_unroll_geometry_struct(cmd, kk_grid_1d(1024 * data->draw_count), true,
                                  info);
  
@@ -505,7 +507,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
  
     return true;
  }
-@@ -1634,6 +1754,11 @@
+@@ -1637,6 +1757,11 @@
        mask |= BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
     }
  
@@ -517,7 +519,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
     struct kk_shader *fragment = cmd->state.shaders[MESA_SHADER_FRAGMENT];
     if (fragment && fragment->info.uses_per_draw_data) {
        mask |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
-@@ -1796,12 +1921,14 @@
+@@ -1799,12 +1924,14 @@
     if (!data->restart || !data->indexed)
        return false;
  
@@ -534,7 +536,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
        /* Unroll list restart only if the user requests it, to avoid associated
         * cost otherwise. Some applications unintentionally leave the primitive
         * restart flag enabled while using list primitives without any restarts,
-@@ -1834,9 +1961,12 @@
+@@ -1837,9 +1964,12 @@
  {
     /* No need to unroll for tessellation. Robustness is handled by tessellator,
      * restart is not supported for patch lists, and flat-shading does not have a
@@ -549,7 +551,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
        return false;
  
     /* Metal does not support triangle fans */
-@@ -1883,21 +2013,27 @@
+@@ -1886,21 +2016,27 @@
  }
  
  /* Prepares emulation data for stages like tessellation. It also upload system
@@ -581,7 +583,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
        struct kk_ptr tess_args =
           kk_pool_alloc(cmd, sizeof(struct poly_tess_params), 4);
        gfx->per_draw_data.tess_params = tess_args.gpu;
-@@ -1906,6 +2042,16 @@
+@@ -1909,6 +2045,16 @@
        }
     }
  
@@ -598,7 +600,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
     struct kk_ptr shader_data_gpu =
        kk_pool_upload(cmd, &gfx->per_draw_data, sizeof(gfx->per_draw_data), 8u);
     if (unlikely(!shader_data_gpu.gpu))
-@@ -1920,6 +2066,8 @@
+@@ -1923,6 +2069,8 @@
  {
     if (grid.mode == KK_GRID_DIRECT)
        mtl_dispatch_threads(enc, grid.size, local_size);
@@ -607,7 +609,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
     else
        mtl_dispatch_threadgroups_with_indirect_buffer(enc, grid.addr,
                                                       local_size);
-@@ -1928,7 +2076,6 @@
+@@ -1931,7 +2079,6 @@
  static struct kk_draw_data
  kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
  {
@@ -615,7 +617,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
     struct kk_graphics_state *gfx = &cmd->state.gfx;
     struct kk_grid grid_vs, grid_tcs, grid_tess;
  
-@@ -1947,7 +2094,7 @@
+@@ -1950,7 +2097,7 @@
           .grids = gfx->tess.indirect_ptr.gpu,
           .indirect = draw.grid.addr,
           .vp = gfx->per_draw_data.vertex_params,
@@ -624,7 +626,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
           .tcs_statistic = 0,
        };
  
-@@ -1979,7 +2126,7 @@
+@@ -1982,7 +2129,7 @@
     mtl_compute_encoder *enc = cs_get_compute(cmd);
     {
        mtl_compute_pipeline_state *pipeline = vs->pipeline.gfx.pre_render[0];
@@ -633,7 +635,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
        mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
                                         MTL_STAGE_DISPATCH);
        mtl_compute_set_pipeline_state(enc, pipeline);
-@@ -2009,23 +2156,151 @@
+@@ -2012,23 +2159,151 @@
  
     draw.grid = kk_grid_indirect(gfx->tess.out_draws_addr);
  
@@ -789,7 +791,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
     };
  
     if (data->indirect) {
-@@ -2071,19 +2346,33 @@
+@@ -2074,19 +2349,33 @@
        return;
  
     bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
@@ -824,10 +826,10 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_cmd_draw.c gsB/src/kosm
  
        /* TODO_KOSMICKRISP Remove this once unroll, tess and any compute does not
         * split render pass */
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c gsB/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
---- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c	2026-11-30 22:40:06.791188664 -0800
-+++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c	2026-11-30 22:40:06.898640101 -0800
-@@ -821,6 +821,10 @@
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c	2026-11-30 23:04:47.177862671 -0800
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c	2026-11-30 23:04:14.868013241 -0800
+@@ -906,6 +906,10 @@
        return lower_sysval_to_per_draw(b, intrin, vertex_params);
     case nir_intrinsic_load_tess_param_buffer_poly:
        return lower_sysval_to_per_draw(b, intrin, tess_params);
@@ -838,10 +840,10 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
     case nir_intrinsic_load_index_size_poly:
        return lower_sysval_to_per_draw(b, intrin, index_size);
     case nir_intrinsic_load_first_vertex:
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_physical_device.c gsB/src/kosmickrisp/vulkan/kk_physical_device.c
---- a/src/kosmickrisp/vulkan/kk_physical_device.c	2026-11-30 22:40:06.834280320 -0800
-+++ b/src/kosmickrisp/vulkan/kk_physical_device.c	2026-11-30 22:40:06.947407321 -0800
-@@ -236,6 +236,7 @@
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c	2026-11-30 23:04:47.177793744 -0800
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c	2026-11-30 23:04:14.868149005 -0800
+@@ -237,6 +237,7 @@
        .dualSrcBlend = true,
        .fragmentStoresAndAtomics = true,
        .fullDrawIndexUint32 = true,
@@ -849,10 +851,10 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_physical_device.c gsB/s
        .imageCubeArray = true,
        .independentBlend = true,
        .inheritedQueries = true,
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmickrisp/vulkan/kk_shader.c
---- a/src/kosmickrisp/vulkan/kk_shader.c	2026-11-30 22:40:06.836511992 -0800
-+++ b/src/kosmickrisp/vulkan/kk_shader.c	2026-11-30 22:40:15.404396204 -0800
-@@ -515,12 +515,9 @@
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c	2026-11-30 23:04:47.178713095 -0800
++++ b/src/kosmickrisp/vulkan/kk_shader.c	2026-11-30 23:04:34.836880936 -0800
+@@ -525,12 +525,9 @@
  
  /* Lowering for the stage which ends up as the vertex stage on hardware */
  static void
@@ -867,7 +869,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     if (is_point)
        NIR_PASS(_, nir, msl_ensure_vertex_point_size_output);
     else
-@@ -914,7 +911,11 @@
+@@ -924,7 +921,11 @@
     if ((nir->info.stage == MESA_SHADER_VERTEX ||
          nir->info.stage == MESA_SHADER_TESS_EVAL) &&
         !emulated_stage) {
@@ -880,7 +882,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
        kk_lower_fs(dev, nir, state);
     }
-@@ -994,6 +995,9 @@
+@@ -1004,6 +1005,9 @@
     ralloc_free((void *)data->entrypoint_name);
     ralloc_free((void *)data->code);
  
@@ -890,7 +892,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     vk_shader_free(&dev->vk, pAllocator, &shader->vk);
  }
  
-@@ -1036,7 +1040,7 @@
+@@ -1046,7 +1050,7 @@
     if (nir->info.stage == MESA_SHADER_VERTEX) {
        nir_shader_intrinsics_pass(nir, gather_vs_inputs, nir_metadata_all,
                                   &shader->info.vs.attribs_read);
@@ -899,7 +901,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
        /* Some meta shaders like vk-meta-resolve will have depth_layout as NONE
         * which is not a valid Metal layout */
-@@ -1110,6 +1114,56 @@
+@@ -1120,6 +1124,64 @@
     return progress;
  }
  
@@ -911,13 +913,21 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
 +{
 +   NIR_PASS(_, nir, kk_nir_lower_poly);
 +
-+   msl_optimize_nir(nir);
++   /* KK_WORKAROUND_21 opaque zero: buffer 0 is the root descriptor table. */
++   msl_optimize_nir(nir, pdev->settings.disabled_workarounds,
++                    pdev->settings.wa21_widen_form
++                       ? -1
++                       : (int32_t)offsetof(struct kk_root_descriptor_table,
++                                           dynamic_buffers[0].zero));
 +   modify_nir_info(nir);
 +
 +   struct nir_to_msl_options translate_options = {
 +      .mem_ctx = NULL,
 +      .disabled_workarounds = pdev->settings.disabled_workarounds,
 +   };
++   if (nir->info.stage != MESA_SHADER_FRAGMENT &&
++       pdev->settings.vertex_compute_workaround_6)
++      translate_options.disabled_workarounds &= ~BITFIELD64_BIT(6);
 +   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
 +      for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
 +         /* If the attachment is unused, default to 4 to avoid issues with alpha
@@ -956,7 +966,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
  static VkResult
  kk_compile_shader(struct kk_device *dev, nir_shader *nir,
                    struct kk_shader *prev_stage,
-@@ -1136,16 +1190,20 @@
+@@ -1146,16 +1208,20 @@
  
     unsigned num_cull_distances =
        prev_stage ? prev_stage->info.num_cull_distances : 0;
@@ -983,7 +993,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
           /* TODO_KOSMICKRISP: Poly lowering breaks with vectorized I/O less than
            * 32-bit, which we support. Lower vertex outputs to scalar. */
           NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
-@@ -1183,61 +1241,62 @@
+@@ -1193,69 +1259,62 @@
        shader->info.tess.tcs_output_stride = poly_tcs_output_stride(nir);
     } else if (stage == MESA_SHADER_TESS_EVAL) {
        /* TODO_KOSMICKRISP: Poly lowering breaks with vectorized I/O less than
@@ -1008,13 +1018,21 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
 -
 -   NIR_PASS(_, nir, kk_nir_lower_poly);
 -
--   msl_optimize_nir(nir);
+-   /* KK_WORKAROUND_21 opaque zero: buffer 0 is the root descriptor table. */
+-   msl_optimize_nir(nir, pdev->settings.disabled_workarounds,
+-                    pdev->settings.wa21_widen_form
+-                       ? -1
+-                       : (int32_t)offsetof(struct kk_root_descriptor_table,
+-                                           dynamic_buffers[0].zero));
 -   modify_nir_info(nir);
 -
 -   struct nir_to_msl_options translate_options = {
 -      .mem_ctx = NULL,
 -      .disabled_workarounds = pdev->settings.disabled_workarounds,
 -   };
+-   if (nir->info.stage != MESA_SHADER_FRAGMENT &&
+-       pdev->settings.vertex_compute_workaround_6)
+-      translate_options.disabled_workarounds &= ~BITFIELD64_BIT(6);
 -   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
 -      for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
 -         /* If the attachment is unused, default to 4 to avoid issues with alpha
@@ -1091,8 +1109,8 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
  
     *shader_out = shader;
  
-@@ -1475,6 +1534,13 @@
-    return kk_compile_ds_state(device, &info);
+@@ -1570,6 +1629,13 @@
+    return samples;
  }
  
 +static void
@@ -1105,7 +1123,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
  /* Copies all msl shader data to the vertex and gathers information for pipeline
   * compilation. */
  static void
-@@ -1531,23 +1597,21 @@
+@@ -1627,23 +1693,21 @@
  
     /* We need to store all other stage sources in the vertex too otherwise we
      * won't be able to create the whole pipeline correctly. */
@@ -1136,7 +1154,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     }
  
     uint8_t topology = state->ia->primitive_topology;
-@@ -1569,6 +1633,17 @@
+@@ -1665,6 +1729,17 @@
        }
     }
  
@@ -1154,7 +1172,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     info->vs.topology =
        vk_primitive_topology_to_mtl_primitive_topology_class(topology);
  }
-@@ -1589,8 +1664,9 @@
+@@ -1685,8 +1760,9 @@
     uint32_t stages_bits = vs->info.vs.additional_stages_bits;
     pipe->gfx.pre_render_count = util_bitcount(stages_bits) - 1u;
     for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
@@ -1166,7 +1184,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
        result = kk_compile_compute_pipeline_impl(device, &vs->msl_data[vs_stage],
                                             local_thread_size,
                                             &pipe->gfx.pre_render[i]);
-@@ -1600,6 +1676,17 @@
+@@ -1696,6 +1772,17 @@
        vs_stage = u_bit_scan(&stages_bits);
     }
  
@@ -1184,7 +1202,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
     mtl_library *vertex_library = mtl_new_library(
        device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
-@@ -1674,6 +1761,65 @@
+@@ -1770,6 +1857,65 @@
     return result;
  }
  
@@ -1250,7 +1268,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
  static VkResult
  kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
  {
-@@ -1702,17 +1848,6 @@
+@@ -1798,17 +1944,6 @@
     nir_shader *nir_shaders[shader_count + 1u];
     struct kk_shader *shaders[shader_count + 1u];
  
@@ -1268,7 +1286,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
      * optimization. */
     const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
-@@ -1720,9 +1855,10 @@
+@@ -1816,9 +1951,10 @@
        const struct vk_shader_compile_info *info = &infos[i];
        nir_shader *nir = info->nir;
  
@@ -1282,7 +1300,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
  
        msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
        kk_lower_nir(dev, nir, emulated_stage, info->robustness,
-@@ -1744,6 +1880,14 @@
+@@ -1840,6 +1976,14 @@
        total_shaders += 1u;
     }
  
@@ -1297,7 +1315,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
                           UINT32_MAX, nir_opts, NULL);
     /* Second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
-@@ -1810,6 +1954,16 @@
+@@ -1906,6 +2050,16 @@
     return result;
  }
  
@@ -1314,7 +1332,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
  static VkResult
  kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
                     struct vk_shader_compile_info *infos,
-@@ -1827,10 +1981,8 @@
+@@ -1923,10 +2077,8 @@
  }
  
  static void
@@ -1326,7 +1344,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
     uint32_t code_length = strlen(data->code) + 1;
     blob_write_uint32(blob, entrypoint_length);
-@@ -1846,23 +1998,23 @@
+@@ -1942,23 +2094,23 @@
     struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
  
     blob_write_bytes(blob, &shader->info, sizeof(shader->info));
@@ -1355,7 +1373,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     data->entrypoint_name = ralloc_array(NULL, char, entrypoint_length);
     if (data->entrypoint_name == NULL)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -1898,7 +2050,7 @@
+@@ -1994,7 +2146,7 @@
     if (shader == NULL)
        return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
  
@@ -1364,7 +1382,7 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     if (result != VK_SUCCESS)
        goto fail;
  
-@@ -1906,12 +2058,18 @@
+@@ -2002,12 +2154,18 @@
  
     if (shader->info.stage == MESA_SHADER_VERTEX) {
        u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
@@ -1384,9 +1402,9 @@ diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.c gsB/src/kosmic
     if (info.stage == MESA_SHADER_COMPUTE) {
        uint32_t local_size_threads = shader->info.cs.local_size.x *
                                      shader->info.cs.local_size.y *
-diff -ruN '--exclude=.git' gsA/src/kosmickrisp/vulkan/kk_shader.h gsB/src/kosmickrisp/vulkan/kk_shader.h
---- a/src/kosmickrisp/vulkan/kk_shader.h	2026-11-30 22:40:06.791188664 -0800
-+++ b/src/kosmickrisp/vulkan/kk_shader.h	2026-11-30 22:40:06.898697448 -0800
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h	2026-11-30 23:04:47.178607772 -0800
++++ b/src/kosmickrisp/vulkan/kk_shader.h	2026-11-30 23:04:14.868788799 -0800
 @@ -13,6 +13,8 @@
  
  #include "kosmickrisp/bridge/mtl_format.h"

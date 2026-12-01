@@ -284,7 +284,18 @@ final class GamepadInput: @unchecked Sendable {
     static let nintendoPositionOn: Bool = flag("MADEIRA_PAD_NINTENDO_POSITION")
     /// Answer per productCategory string, kept on `queue` (sample() is the only caller).
     private static var nintendoByCategory = [String: Bool]()
+    /// pad-face-swap (Nov 26): env.MADEIRA_PAD_FACE_SWAP = 1 swaps A/B and X/Y for
+    /// EVERY pad (a pad whose A/B come out flipped, e.g. GameSir X5 Lite); = 0 never
+    /// swaps (even Switch Pro). Unset or anything else: the automatic rule below.
+    private static let faceSwapForce: Bool? = {
+        switch MadeiraConfig.get("env.MADEIRA_PAD_FACE_SWAP") ?? ProcessInfo.processInfo.environment["MADEIRA_PAD_FACE_SWAP"] {
+        case "1": LogStore.shared.log("[xinput] face-swap forced ON (env.MADEIRA_PAD_FACE_SWAP = 1)"); return true
+        case "0": LogStore.shared.log("[xinput] face-swap forced OFF (env.MADEIRA_PAD_FACE_SWAP = 0)"); return false
+        default: return nil
+        }
+    }()
     static func nintendoPosition(_ controller: GCController?) -> Bool {
+        if let force = faceSwapForce { return force } // pad-face-swap override wins
         guard nintendoPositionOn, let category = controller?.productCategory else { return false }
         if let known = nintendoByCategory[category] { return known }
         // Switch Pro (and third-party pads in Switch mode) and the Joy-Con pair only:
@@ -485,6 +496,14 @@ final class GamepadInput: @unchecked Sendable {
     /// reporting buttons with its axes frozen at rest (device log 107: buttons and
     /// triggers reached the game, the sticks never left zero).
     static let profileCheck: Bool = flag("MADEIRA_XINPUT_PROFILE_CHECK")  // 0: a slot keeps the profile its controller had when it joined
+    /// ml2200 (pad-active-sync): the poll's own "app is active" flag (`active`) is set at start from
+    /// applicationState and then only by the resign/become-active notifications. A start while the app is
+    /// still inactive, with the become-active notification already gone, leaves it false for good: every
+    /// pad read is then zero, in the menus and in the game, while the pad shows as connected (Matrix,
+    /// 0.2.100 and 0.2.101, iPad17,1, iPadOS 27.2: pad connected, no press ever reached Madeira; UNPROVEN
+    /// as his cause). Each refresh (connect, disconnect, the 2 s check) now reads applicationState again
+    /// and fixes a flag that is wrong, with a log line. env.MADEIRA_XINPUT_ACTIVE_SYNC = 0: as before.
+    static let activeSync: Bool = flag("MADEIRA_XINPUT_ACTIVE_SYNC")
     /// ml2190: the first 8 times each slot's sticks leave rest, with GameController's raw values.
     private static var stickDiagLeft = [8, 8, 8, 8]
     private static var stickDiagLive = [false, false, false, false]
@@ -535,7 +554,26 @@ final class GamepadInput: @unchecked Sendable {
         }
     }
 
+    /// ml2200: see activeSync. The queue owns `active`; the check and the fix both run there.
+    @MainActor private func syncActive(_ why: String) {
+        guard Self.activeSync else { return }
+        let appActive = UIApplication.shared.applicationState == .active
+        queue.async { [self] in
+            guard active != appActive else { return }
+            active = appActive
+            madeira_pad_output_set_active(appActive ? 1 : 0)   // rumble and triggers follow, as setActive does
+            LogStore.shared.log("[xinput] ml2200 the app is \(appActive ? "active" : "not active") but the pad poll had it \(appActive ? "off" : "on"): synced (\(why); env.MADEIRA_XINPUT_ACTIVE_SYNC = 0 turns this off)")
+            if !appActive {
+                touchState.clear()
+                if keyboardMouse != nil { PadKeyboardMouse.shared.releaseAll("inactive") }
+            }
+            updateTimer()
+            sample()
+        }
+    }
+
     @MainActor private func refreshControllers() {
+        syncActive("refresh")
         // Capture the live profile on main. Re-fetching extendedGamepad on the
         // polling queue yielded stale axes on devices tested in the fork.
         if controllerGyro { PadAssistSensors.setControllerGyro(true) }
@@ -666,7 +704,7 @@ final class GamepadInput: @unchecked Sendable {
                 // No controller for the game: gyro aim can still move the mouse
                 // (with nothing to hold, only "Always" does).
                 if i == 0, active, let assist, gyroMouse(physical: false, touch: false) {
-                    gyroToMouse(assist, held: assist.when == .always)
+                    gyroToMouse(assist, held: GyroAim.heldWithoutPad(assist.when))
                 }
                 winios_gamepad_set_state(Int32(i), nil)
                 clearBattery(i)

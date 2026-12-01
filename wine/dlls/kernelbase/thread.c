@@ -79,6 +79,35 @@ struct _PROC_THREAD_ATTRIBUTE_LIST
     struct proc_thread_attr attrs[];
 };
 
+/* Playport: the new thread's own start before the caller may suspend it.
+ *
+ * On iOS the server suspends a thread through Mach. A thread suspended
+ * before its init_thread request has reached the server never runs:
+ * Half-Life 2 creates its worker threads suspended and suspends each one
+ * again at once to read its context, and the one whose init came after that
+ * suspension stayed parked, so the engine waited 60 s for it ("Thread failed
+ * to initialize") with a black screen. The server learns the thread's TEB
+ * from init_thread, so the creator waits, up to about a second, until
+ * ThreadBasicInformation shows it. */
+#ifdef __i386__
+static void wait_thread_started( HANDLE handle )
+{
+    THREAD_BASIC_INFORMATION info;
+    LARGE_INTEGER delay;
+    unsigned int i;
+
+    delay.QuadPart = -10000; /* 1 ms */
+    for (i = 0; i < 1000; i++)
+    {
+        if (NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL )) return;
+        if (info.TebBaseAddress) return;
+        if (i < 16) NtYieldExecution();
+        else NtDelayExecution( FALSE, &delay );
+    }
+}
+#endif
+
+
 /***************************************************************************
  *           CreateRemoteThreadEx   (kernelbase.@)
  */
@@ -157,6 +186,9 @@ HANDLE WINAPI DECLSPEC_HOTPATCH CreateRemoteThreadEx( HANDLE process, SECURITY_A
         RtlReleaseActivationContext( actctx );
     }
 
+#ifdef __i386__
+    if (process == GetCurrentProcess()) wait_thread_started( handle );
+#endif
     if (id) *id = HandleToULong( client_id.UniqueThread );
     if (!(flags & CREATE_SUSPENDED)) NtResumeThread( handle, &ret );
     return handle;

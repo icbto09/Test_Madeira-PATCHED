@@ -395,6 +395,8 @@ enum LogTrail {
         return (shown?.1, session.steps.contains { $0.0 == "JIT on" }, session.began)
     }
     private static var warnings = 0
+    /// (get-help-tidy) The game of the newest session (never cleared), so an alert after a stop can carry its name.
+    static var lastTitle: String?
 
     static func clock(_ date: Date) -> String {
         // [plain-time] HH:mm:ss in local time from localtime_r: a new DateFormatter per call crashed
@@ -421,7 +423,10 @@ enum LogTrail {
         LogStore.shared.log(words, level: .error)
         // (get-help) Not after the background: iOS ending it there, or a swipe, is no game problem.
         if fields["background"] == nil, let game = fields["game"] {
-            GetHelpCenter.stopped(title: game, windowsPath: fields["path"], why: "Madeira closed while it ran")
+            GetHelpCenter.stopped(title: game, windowsPath: fields["path"], why: "Madeira closed while it ran",
+                                  cause: GetHelp.stoppedSmart
+                                    ? String(format: L("Madeira closed while %@ was running: the app crashed or iOS ended it to free memory. Get Help looks at the log and tells you what to try."), game)
+                                    : nil)
             AutoTune.lastRunKilled(title: game, windowsPath: fields["path"], fields: fields)   // (auto-tune)
         }
         LogRuns.previousRun(String(words.dropFirst("[last-run] ".count)))
@@ -438,6 +443,8 @@ enum LogTrail {
         session.dockResult = nil; session.inMenu = false; session.backAt = nil; session.background = nil
         session.warningsAtStart = warnings; session.began = false
         lock.unlock()
+        lastTitle = entry.title
+        GetHelpCenter.sessionStarted(title: entry.title)   // (stopped-smart) an older "Stopped" offer is stale now
         var store = "a game you added"
         if let id = entry.steamAppID { store = "Steam \(id)" }
         else if let id = entry.epicAppName { store = "Epic \(id)" }
@@ -463,6 +470,7 @@ enum LogTrail {
         }
         session.inMenu = false; session.began = true
         lock.unlock()
+        if fresh { lastTitle = entry.title; GetHelpCenter.sessionStarted(title: entry.title) }
         if fresh { AutoTune.play() }   // (auto-tune) a start without Play: its run starts here in the log
         if !LogRuns.began(title: entry.title) {   // a start without Play: its run starts here
             LogRuns.start(title: entry.title, store: dock ? "Madeira Dock" : "", windowsPath: entry.windowsPath, settings: RunLedger.settingsText(entry))
@@ -560,18 +568,21 @@ enum LogTrail {
         LogStore.shared.log(line, level: why == "it closed by itself" && code.hasPrefix("exit code 0") ? .info : .error)
         // (get-help) The game stopped by itself: a Windows error, an exit code other than 0, or no
         // window at all. Not when the player quit or stopped it (reason).
-        if reason == nil, code.hasPrefix("Windows error") || (code.hasPrefix("exit code ") && !code.hasPrefix("exit code 0"))
-            || why == "it stopped before its window showed" {
-            GetHelpCenter.stopped(title: title, windowsPath: windowsPath, why: "\(why); \(code)")
+        // (stopped-smart) GetHelpCenter.verdict: also quiet for helper programs, installers and a game's own exit.
+        let verdict = GetHelpCenter.verdict(reason: reason, code: code, why: why, windowShown: shown != nil,
+                                            seconds: total, wineCrash: crash != nil, title: title)
+        if verdict.crashed {
+            GetHelpCenter.stopped(title: title, windowsPath: windowsPath, why: "\(why); \(code)", cause: verdict.words)
         }
         // (fix-check) A run since Get Help's Apply: ask whether the fix worked (GetHelpView.swift).
-        let stoppedByItself = reason == nil && (code.hasPrefix("Windows error") || (code.hasPrefix("exit code ") && !code.hasPrefix("exit code 0"))
-            || why == "it stopped before its window showed")
+        let stoppedByItself = verdict.crashed
         GetHelpCenter.gameFinished(windowsPath: windowsPath, started: Date().addingTimeInterval(-total), seconds: total,
                                    ended: stoppedByItself ? "crash" : (reason != nil ? "quit" : "normal"))
         // (rate-after-run) Only a clean run: no Windows error or exit code other than 0 (even if the player pressed Stop), a window showed, no Wine crash.
         let badEnd = code.hasPrefix("Windows error") || (code.hasPrefix("exit code ") && !code.hasPrefix("exit code 0"))
         if !badEnd, crash == nil, shown != nil { GetHelpCenter.ratePrompt(title: title, windowsPath: windowsPath, seconds: total) }
+        // (badge-after-stop) The game page's pill: "Stopped last time" until a run that went well.
+        RunBadge.lastRun(windowsPath: windowsPath, stopped: stoppedByItself ? true : (!badEnd && crash == nil && shown != nil ? false : nil))
         // (auto-tune) Read this run's log: judge a fix being tried, or get an offer ready after a crash.
         AutoTune.ended(title: title, windowsPath: windowsPath, started: Date().addingTimeInterval(-total), seconds: total,
                        windowShown: shown != nil, ending: stoppedByItself ? .crashed : .played)

@@ -231,11 +231,13 @@ enum MadeiraConfig {
     }
 
     /// An app-side switch spelled like the native ones: `env.NAME = value` in
-    /// madeira.cfg, else the process environment, else `fallback`. Any value
-    /// other than "0" means on.
+    /// madeira.cfg, else the process environment, else `fallback`. "0", "off",
+    /// "no" and "false" (any case) mean off; any other value means on (ml-er9: was
+    /// every value but "0").
     static func flag(_ name: String, fallback: Bool = true) -> Bool {
-        if presentCached, let v = all()["env." + name] { return v != "0" }
-        return getenv(name).map { String(cString: $0) != "0" } ?? fallback
+        func on(_ v: String) -> Bool { !["0", "off", "no", "false"].contains(v.lowercased()) }
+        if presentCached, let v = all()["env." + name] { return on(v) }
+        return getenv(name).map { on(String(cString: $0)) } ?? fallback
     }
 
     /// One-time migration: with no madeira.cfg and at least one legacy file,

@@ -40,9 +40,12 @@ def block(start, end="\n}\n"):
 res = block("struct mad_resource {", "\n};\n")
 check("struct mad_resource carries metal_bytes", "UINT64 metal_bytes;" in res)
 
-create = block("static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap_type,\n"
-               "                                      const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out,\n"
-               "                                      struct mad_memheap *ph, UINT64 poff) {")
+# fork: [res-ptr] wraps the creator, whose body is mad_create_resource_at_impl
+_name = "mad_create_resource_at_impl" if "static HRESULT mad_create_resource_at_impl(" in src else "mad_create_resource_at"
+_pad = " " * 38   # the continuation lines kept the original indentation
+create = block("static HRESULT " + _name + "(struct mad_device *d, D3D12_HEAP_TYPE heap_type,\n"
+               + _pad + "const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out,\n"
+               + _pad + "struct mad_memheap *ph, UINT64 poff) {")
 acct = create[create.index("if (!r->placed_heap) {   /* ml1057"):]
 acct = acct[:acct.index("hr = res_QI(")]
 check("standalone textures only: not placed in an application heap, not in a runtime texture heap",

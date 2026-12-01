@@ -319,7 +319,12 @@ public:
       break;
     }
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
-    case D3D11_QUERY_PIPELINE_STATISTICS: {
+    case D3D11_QUERY_PIPELINE_STATISTICS:
+    case D3D11_QUERY_SO_STATISTICS: // ml-erE149 (upstream 3Shain/dxmt 8c92822)
+    case D3D11_QUERY_SO_STATISTICS_STREAM0:
+    case D3D11_QUERY_SO_STATISTICS_STREAM1:
+    case D3D11_QUERY_SO_STATISTICS_STREAM2:
+    case D3D11_QUERY_SO_STATISTICS_STREAM3: {
       // ignore
       break;
     }
@@ -366,7 +371,12 @@ public:
       ctx_state.building_visibility_queries.erase(building_query);
       break;
     }
-    case D3D11_QUERY_PIPELINE_STATISTICS: {
+    case D3D11_QUERY_PIPELINE_STATISTICS:
+    case D3D11_QUERY_SO_STATISTICS: // ml-erE149 (upstream 3Shain/dxmt 8c92822)
+    case D3D11_QUERY_SO_STATISTICS_STREAM0:
+    case D3D11_QUERY_SO_STATISTICS_STREAM1:
+    case D3D11_QUERY_SO_STATISTICS_STREAM2:
+    case D3D11_QUERY_SO_STATISTICS_STREAM3: {
       // ignore
       break;
     }

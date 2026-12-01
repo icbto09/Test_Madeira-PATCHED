@@ -128,6 +128,29 @@ extern kern_return_t vm_protect(mach_port_t target_task, vm_address_t address,
  * would resolve a stale guest_rx to memory that no longer backs it. Declared here
  * so those earlier call sites do not create an implicit declaration. */
 #include <stdint.h>
+
+/* Playport-derived fixes (pack pp-unix-fixes, credit: the Playport authors, GPL-3.0-or-later).
+ * env.MADEIRA_PP_OFF = all, or a comma list of fix names, turns them off. */
+static int pp_fix_on_slow( const char *name )
+{
+    const char *e = getenv( "MADEIRA_PP_OFF" ), *p;
+    size_t n = strlen( name );
+
+    if (!e || !*e) return 1;
+    if (!strcmp( e, "all" )) return 0;
+    for (p = e; *p; )
+    {
+        const char *q = strchr( p, ',' );
+        size_t l = q ? (size_t)(q - p) : strlen( p );
+
+        if (l == n && !strncmp( p, name, n )) return 0;
+        if (!q) break;
+        p = q + 1;
+    }
+    return 1;
+}
+#define PP_FIX_ON(name) ({ static int v_ = -1; if (v_ < 0) v_ = pp_fix_on_slow( name ); v_; })
+
 void ios_mono_alias_publish( uint64_t guest_rx, uint64_t host_rw, uint64_t size );
 void ios_mono_alias_retire( uint64_t guest_rx );
 
@@ -581,7 +604,27 @@ static void ios_pool_tail_unreserve( volatile size_t *reserved, size_t mine, siz
  * freed-but-unreused range stays valid during the grace window. */
 static pthread_mutex_t ios_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
-#define IOS_POOL_LEDGER_MAX 1024
+/* ml-erE020: the ledger and the freelist held 1024 entries each, and a full
+ * table loses pool space for the rest of the session (a range never entered in
+ * the ledger is never reclaimed; a freed range that finds no freelist slot is
+ * never handed out again). The GTA V Epic 0.2.101 log reached 704 freelist
+ * ranges after 36 reclaims, and StarCraft via Battle.net peaked near 700 live
+ * images. Both tables now have 4096 slots. env MADEIRA_POOL_FULL_KEEP=0 keeps
+ * the old cap of 1024 (read once). ios_pool_full_lost counts the bytes the
+ * FULL paths still lose, for the FULL log lines. */
+#define IOS_POOL_TABLE_SLOTS 4096
+static int ios_pool_table_cap( void )
+{
+    static int cap;
+    if (!cap)
+    {
+        const char *e = getenv( "MADEIRA_POOL_FULL_KEEP" );
+        cap = (e && !strcmp( e, "0" )) ? 1024 : IOS_POOL_TABLE_SLOTS;
+    }
+    return cap;
+}
+static size_t ios_pool_full_lost;   /* ml-erE020: bytes lost to a full ledger or freelist */
+#define IOS_POOL_LEDGER_MAX ios_pool_table_cap()
 struct ios_pool_alloc
 {
     size_t off;         /* pool offset */
@@ -589,10 +632,10 @@ struct ios_pool_alloc
     void  *peb;         /* allocating pseudo-process; NULL = session/unknown */
     uint64_t tag;       /* madeira-pool-same-image: image layout fingerprint, 0 = none */
 };
-static struct ios_pool_alloc ios_pool_ledger[IOS_POOL_LEDGER_MAX];
+static struct ios_pool_alloc ios_pool_ledger[IOS_POOL_TABLE_SLOTS];
 static int ios_pool_ledger_count;
 
-#define IOS_POOL_FREE_MAX 1024  /* madeira-pool-same-image: whole poisoned ranges are kept */
+#define IOS_POOL_FREE_MAX ios_pool_table_cap()  /* madeira-pool-same-image: whole poisoned ranges are kept; ml-erE020: 4096 */
 #define IOS_POOL_REUSE_GRACE_SEC 3
 /* Darwin madvise: MADV_FREE marks pages volatile; MADV_FREE_REUSE is the
  * documented cancel. Guard for older SDK headers. */
@@ -607,7 +650,7 @@ struct ios_pool_free
     int    advised;   /* physical pages returned via MADV_FREE (post-grace) */
     uint64_t tag;     /* madeira-pool-same-image: layout of the image that held it, 0 = none */
 };
-static struct ios_pool_free ios_pool_freelist[IOS_POOL_FREE_MAX];
+static struct ios_pool_free ios_pool_freelist[IOS_POOL_TABLE_SLOTS];
 static int ios_pool_free_count;
 
 /* ml224: describe a faulting address against the JIT-pool ledger.
@@ -1065,7 +1108,13 @@ static int ios_lean_diag_virtual( void )
     {
         const char *e = getenv( "MADEIRA_LEAN_DIAG" );
         v = e && *e && strcmp( e, "0" ) != 0;
+        if (!e || !*e) v = 2;   /* ml-er10: unset = lean once the footprint is 2400 MB or more */
     }
+    /* ml-er10: the warmer's own 250 ms cadence starts at the same 2400 MB (ios_pool_warmer_thread);
+     * env.MADEIRA_LEAN_DIAG = 0 keeps the full diagnostics at any footprint. server_ios.c reads the
+     * switch itself and is unchanged, so its samplers and the ml1292 stuck-store check are not tied
+     * to this default. */
+    if (v == 2) return ios_last_footprint_mb >= 2400;
     return v;
 }
 
@@ -1087,6 +1136,7 @@ static int ios_lean_mprotect_log( void )
 static unsigned ios_warmer_sweep_cycles( void )
 {
     static unsigned v;
+    static int sweep_auto;
     if (!v)
     {
         /* cycles of ~2 s between the warmer's map walk and slot/window inventory (default 30; 5 = old). */
@@ -1094,8 +1144,9 @@ static unsigned ios_warmer_sweep_cycles( void )
         const char *lean = getenv( "MADEIRA_LEAN_DIAG" );   /* madeira-bcd lean-diag: 300 (~10 min) */
         unsigned long n = e && *e ? strtoul( e, NULL, 10 ) : 0;
         v = n >= 1 && n <= 100000 ? (unsigned)n : lean && *lean && strcmp( lean, "0" ) != 0 ? 300 : 30;
+        sweep_auto = !(n >= 1 && n <= 100000) && !(lean && *lean);   /* ml-er10 */
     }
-    return v;
+    return sweep_auto && ios_lean_diag_virtual() ? 300 : v;   /* ml-er10: lean from 2400 MB */
 }
 
 static void ios_swap_heat_tick( void );   /* swap-heat (opt-in), after the swap tier's core */
@@ -1962,7 +2013,9 @@ static void ios_jumbo_census( void *hint, size_t size, void *result, unsigned st
                 granted_bases[granted_n++] = (uint64_t)(uintptr_t)result;
                 /* a guard-style reserve returns the FORBIDDEN ZONE base; PA
                  * records the pool proper, 64KB higher. Look for both. */
-                if (granted_n < 8 && (size & 0xffff) == 0x10000 - 0)
+                /* ml-erE022: was (size & 0xffff) == 0x10000, never true; a guard-style reserve is
+                 * whole MBs plus the 64 KB zone (logs show size=0x400010000) */
+                if (granted_n < 8 && (size & 0xfffff) == 0x10000)
                     granted_bases[granted_n++] = (uint64_t)(uintptr_t)result + 0x10000;
             } }
     if (st && granted_n && !owner_searched)
@@ -2600,13 +2653,26 @@ void ios_jumbo_holdback_init( void )
     }
 }
 
+/* ml-erE242: take() and carve() read the holdback, munmap part of it and update it. Their callers
+ * (the jumbo paths of NtAllocateVirtualMemory, anon_mmap_alloc's ml1029 carve) do not all hold
+ * virtual_mutex, so two threads could both pass the size test and both munmap: the second munmap
+ * would then remove what the first thread had just mapped there. This leaf lock (nothing else is
+ * taken under it) makes each check-and-release happen once. It changes no result. */
+static pthread_mutex_t ios_jumbo_hold_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* Returns the held base if this request can be served from it, else 0. The
  * caller maps at that address; the hold is released first and consumed once. */
 static uintptr_t ios_jumbo_holdback_take( size_t size )
 {
-    uintptr_t base = ios_jumbo_hold_base;
+    uintptr_t base;
 
-    if (!ios_jumbo_hold_size || size > ios_jumbo_hold_size || size < ios_jumbo_hold_min) return 0;
+    pthread_mutex_lock( &ios_jumbo_hold_lock );   /* ml-erE242 */
+    base = ios_jumbo_hold_base;
+    if (!ios_jumbo_hold_size || size > ios_jumbo_hold_size || size < ios_jumbo_hold_min)
+    {
+        pthread_mutex_unlock( &ios_jumbo_hold_lock );   /* ml-erE242 */
+        return 0;
+    }
     dprintf( 2, "[jumbo-hold] ml996 releasing the holdback 0x%llx +%llu MB for a %llu MB "
              "request\n", (unsigned long long)base,
              (unsigned long long)ios_jumbo_hold_size >> 20,
@@ -2615,6 +2681,7 @@ static uintptr_t ios_jumbo_holdback_take( size_t size )
     ios_va_release_note();
     ios_jumbo_hold_base = 0;
     ios_jumbo_hold_size = 0;
+    pthread_mutex_unlock( &ios_jumbo_hold_lock );   /* ml-erE242 */
     return base;
 }
 
@@ -2641,22 +2708,23 @@ static uintptr_t ios_jumbo_holdback_carve( size_t size )
 {
     uintptr_t top, at;
 
-    if (!ios_jumbo_hold_size || !ios_jumbo_hold_keep) return 0;
-    if (size > ios_jumbo_hold_size) return 0;
-    if (ios_jumbo_hold_size - size < ios_jumbo_hold_keep) return 0;
+    pthread_mutex_lock( &ios_jumbo_hold_lock );   /* ml-erE242: every return below unlocks */
+    if (!ios_jumbo_hold_size || !ios_jumbo_hold_keep) goto refuse;
+    if (size > ios_jumbo_hold_size) goto refuse;
+    if (ios_jumbo_hold_size - size < ios_jumbo_hold_keep) goto refuse;
 
     top = ios_jumbo_hold_base + ios_jumbo_hold_size;
     at  = (top - size) & ~(uintptr_t)0xffff;      /* 64K granule */
-    if (at < ios_jumbo_hold_base) return 0;
+    if (at < ios_jumbo_hold_base) goto refuse;
     size = (size_t)(top - at);
-    if (ios_jumbo_hold_size - size < ios_jumbo_hold_keep) return 0;
+    if (ios_jumbo_hold_size - size < ios_jumbo_hold_keep) goto refuse;
 
     /* Release just this slice; the rest of the holdback stays PROT_NONE-held. */
     if (munmap( (void *)at, size ) != 0)
     {
         dprintf( 2, "[jumbo-hold] ml1029 carve munmap(0x%llx +%llu MB) FAILED errno=%d\n",
                  (unsigned long long)at, (unsigned long long)size >> 20, errno );
-        return 0;
+        goto refuse;
     }
     ios_va_release_note();
     ios_jumbo_hold_size -= size;
@@ -2667,7 +2735,11 @@ static uintptr_t ios_jumbo_holdback_carve( size_t size )
              (unsigned long long)ios_jumbo_hold_base,
              (unsigned long long)ios_jumbo_hold_size >> 20,
              (unsigned long long)ios_jumbo_hold_keep >> 20 );
+    pthread_mutex_unlock( &ios_jumbo_hold_lock );   /* ml-erE242 */
     return at;
+refuse:
+    pthread_mutex_unlock( &ios_jumbo_hold_lock );   /* ml-erE242 */
+    return 0;
 }
 
 
@@ -2704,7 +2776,7 @@ static void ios_va_occupancy_probe( const char *why )
                      (unsigned long long)addr, (unsigned long long)(size >> 20),
                      info.protection, info.max_protection, info.user_tag,
                      info.share_mode,
-                     (unsigned)(((unsigned long long)info.pages_resident * 4096) >> 20),
+                     (unsigned)(((unsigned long long)info.pages_resident << 14) >> 20),   /* ml-erE019: 16 KB pages, as the other walks here */
                      depth ? " (submap)" : "" );
             shown++;
         }
@@ -3036,6 +3108,31 @@ static int ios_pool_keep_big( size_t range, size_t want, int bump_ok )
     return bump_ok && range >= 32u * 1024 * 1024 && range / 4 >= want;
 }
 
+/* ml-er5: set by callers that hold virtual_mutex (mprotect_exec, via
+ * ios_pool_alloc_range_vm). The reuse-grace waits below sleep with only
+ * ios_pool_lock dropped, so under virtual_mutex up to 2 x 4 s froze every other
+ * thread's alloc/protect/fault. Under the lock a wait is capped at 200 ms and the
+ * request falls back as it does when the grace has not passed; the grace itself is
+ * never shortened. A bump-short request (no fallback but EXHAUSTED) keeps the full
+ * wait. env.MADEIRA_POOL_GRACE_SKIP_LOCKED = 0 restores the full wait everywhere. */
+static __thread int ios_pool_under_vmutex;
+
+static int ios_pool_grace_steps( int no_fallback )
+{
+    static int full = -1;
+    static int n_cap;
+    if (full < 0)
+    {
+        const char *e = getenv( "MADEIRA_POOL_GRACE_SKIP_LOCKED" );  /* "0" = old, "1"/unset/other = new */
+        full = (e && e[0] == '0' && !e[1]);
+    }
+    if (full || no_fallback || !ios_pool_under_vmutex) return 40;
+    if (n_cap++ < 8)
+        dprintf( 2, "[pool-grace] ml-er5 virtual_mutex held: a reuse-grace wait is capped at 200 ms "
+                 "(env.MADEIRA_POOL_GRACE_SKIP_LOCKED = 0 restores the 4 s wait)\n" );
+    return 2;
+}
+
 /* Allocate a page-aligned range from the pool head: free list first
  * (grace-expired best-fit, ios_pool_best_fit; remainder returned to the
  * list), bump second.
@@ -3097,8 +3194,8 @@ static size_t ios_pool_alloc_range_ex( size_t alloc_size, size_t pool_limit,
     if (pool_limit && ios_pool_big_size && !ios_pool_big_taken && alloc_size >= IOS_POOL_BIG_MIN &&
         alloc_size <= ios_pool_big_size)
     {
-        int waited = 0;
-        while (now - ios_pool_big_freed_at < IOS_POOL_REUSE_GRACE_SEC && waited < 40)
+        int waited = 0, wait_max = now - ios_pool_big_freed_at < IOS_POOL_REUSE_GRACE_SEC ? ios_pool_grace_steps( 0 ) : 0; /* ml-er5 */
+        while (now - ios_pool_big_freed_at < IOS_POOL_REUSE_GRACE_SEC && waited < wait_max)
         {
             pthread_mutex_unlock( &ios_pool_lock );
             { struct timespec ts = { 0, 100 * 1000 * 1000 }; nanosleep( &ts, NULL ); }
@@ -3131,7 +3228,7 @@ static size_t ios_pool_alloc_range_ex( size_t alloc_size, size_t pool_limit,
     }
     if (off == (size_t)-1 && (alloc_size >= 32u * 1024 * 1024 || bump_short))
     {
-        int waited = 0;
+        int waited = 0, wait_max = -1; /* ml-er5: set on the first pending pass */
         for (;;)
         {
             int ready = 0, pending = 0;
@@ -3142,7 +3239,9 @@ static size_t ios_pool_alloc_range_ex( size_t alloc_size, size_t pool_limit,
                 if (!IOS_POOL_IN_REACH(ios_pool_freelist[i].off)) continue;
                 if (now - ios_pool_freelist[i].freed_at < IOS_POOL_REUSE_GRACE_SEC) pending = 1; else ready = 1;
             }
-            if (ready || !pending || waited >= 40) break;
+            if (ready || !pending) break;
+            if (wait_max < 0) wait_max = ios_pool_grace_steps( bump_short );
+            if (waited >= wait_max) break;
             pthread_mutex_unlock( &ios_pool_lock );
             { struct timespec ts = { 0, 100 * 1000 * 1000 }; nanosleep( &ts, NULL ); }
             waited++;
@@ -3303,6 +3402,16 @@ static size_t ios_pool_alloc_range_ex( size_t alloc_size, size_t pool_limit,
                     ios_pool_free_count++;
                     kept += r_size[r];
                 }
+                if (r < nr)   /* ml-erE020: freelist full, the remaining runs were dropped silently */
+                {
+                    size_t dropped = 0;
+                    int d;
+                    for (d = r; d < nr; d++) dropped += r_size[d];
+                    ios_pool_full_lost += dropped;
+                    dprintf(2, "[jit-pool] freelist FULL — %d executable run(s) 0x%lx bytes of off=0x%lx dropped "
+                            "(0x%lx lost this session)\n", nr - r, (unsigned long)dropped,
+                            (unsigned long)bad.off, (unsigned long)ios_pool_full_lost);
+                }
                 dprintf(2, "[jit-pool] POISONED range off=0x%lx size=0x%lx cur=0x%x max=0x%x — %s"
                         " (0x%lx in %d executable runs kept on the freelist)\n",
                         (unsigned long)bad.off, (unsigned long)bad.size, cur, mx,
@@ -3397,7 +3506,14 @@ static size_t ios_pool_alloc_range_ex( size_t alloc_size, size_t pool_limit,
                 for (k = 0; k < np; k++)
                 {
                     below += psz[k];
-                    if (ios_pool_free_count >= IOS_POOL_FREE_MAX) continue;
+                    if (ios_pool_free_count >= IOS_POOL_FREE_MAX)
+                    {
+                        ios_pool_full_lost += psz[k];   /* ml-erE020: was dropped silently */
+                        dprintf(2, "[jit-pool] freelist FULL — split-pool piece off=0x%lx size=0x%lx dropped "
+                                "(0x%lx lost this session)\n", (unsigned long)poff[k], (unsigned long)psz[k],
+                                (unsigned long)ios_pool_full_lost);
+                        continue;
+                    }
                     ios_pool_freelist[ios_pool_free_count].off = poff[k];
                     ios_pool_freelist[ios_pool_free_count].size = psz[k];
                     ios_pool_freelist[ios_pool_free_count].freed_at = 0;
@@ -3480,8 +3596,13 @@ static size_t ios_pool_alloc_range_ex( size_t alloc_size, size_t pool_limit,
             ios_pool_ledger[ios_pool_ledger_count].tag  = tag;  /* madeira-pool-same-image */
             ios_pool_ledger_count++;
         }
-        else dprintf(2, "[jit-pool] ledger FULL — range off=0x%lx will never be reclaimed\n",
-                     (unsigned long)off);
+        else
+        {
+            ios_pool_full_lost += alloc_size;   /* ml-erE020 */
+            dprintf(2, "[jit-pool] ledger FULL (%d) — range off=0x%lx size=0x%lx will never be reclaimed "
+                    "(0x%lx lost this session)\n", IOS_POOL_LEDGER_MAX, (unsigned long)off,
+                    (unsigned long)alloc_size, (unsigned long)ios_pool_full_lost);
+        }
     }
 
     pthread_mutex_unlock( &ios_pool_lock );
@@ -3656,6 +3777,16 @@ static size_t ios_pool_alloc_range( size_t alloc_size, size_t pool_limit )
     return ios_pool_alloc_range_tagged( alloc_size, pool_limit, 0 );
 }
 
+/* ml-er5: the same, for a caller that holds virtual_mutex (see ios_pool_grace_steps). */
+static size_t ios_pool_alloc_range_vm( size_t alloc_size, size_t pool_limit, uint64_t tag )
+{
+    size_t off;
+    ios_pool_under_vmutex++;
+    off = ios_pool_alloc_range_tagged( alloc_size, pool_limit, tag );
+    ios_pool_under_vmutex--;
+    return off;
+}
+
 /* Default-off overflow for small image copies. EC_CODE and images reserve
  * from the same atomic region-C cursor, so neither can overwrite the other.
  * Live code buffers, the low-VA margin and existing reuse grace are untouched. */
@@ -3794,6 +3925,48 @@ static size_t ios_pool_take_freed_for_tail( size_t alloc_size )
         }
     pthread_mutex_unlock( &ios_pool_lock );
     return off;
+}
+
+/* ml-er8: env.MADEIRA_RWX_FAIL_HONEST. 1 (default): an anon RWX request whose vm_remap or
+ * vm_protect(R+X) fails returns -1/ENOMEM instead of 0 (success). 0: returns 0 as before.
+ * Read once. */
+static int ios_rwx_fail_honest(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_RWX_FAIL_HONEST" );
+        on = (e && !strcmp( e, "0" )) ? 0 : 1;
+    }
+    return on;
+}
+
+/* ml-er8: give back a range ios_pool_alloc_range just handed to the current process
+ * and nothing uses yet: its ledger entry goes and the range goes on the freelist
+ * (ios_pool_free_put, the reuse grace applies), as ios_jit_reclaim_process would at
+ * exit. A range in the big-image slot, or one the freelist has no room for, keeps
+ * its ledger entry and is reclaimed at process exit as before. */
+static void ios_pool_unalloc_range( size_t off, size_t size )
+{
+    void *peb = ios_jit_current_peb();
+    int i, put = 0;
+
+    pthread_mutex_lock( &ios_pool_lock );
+    if (!(ios_pool_big_size && off < ios_pool_big_off + ios_pool_big_size && off + size > ios_pool_big_off))
+        for (i = ios_pool_ledger_count - 1; i >= 0; i--)
+            if (ios_pool_ledger[i].off == off && ios_pool_ledger[i].size == size && ios_pool_ledger[i].peb == peb)
+            {
+                if (ios_pool_free_put( ios_pool_freelist, &ios_pool_free_count, IOS_POOL_FREE_MAX,
+                                       off, size, time( NULL ), ios_pool_range_clean ))
+                {
+                    ios_pool_ledger[i] = ios_pool_ledger[--ios_pool_ledger_count];
+                    put = 1;
+                }
+                break;
+            }
+    pthread_mutex_unlock( &ios_pool_lock );
+    dprintf( 2, "[jit-pool] ml-er8 off=0x%lx size=0x%lx %s\n", (unsigned long)off, (unsigned long)size,
+             put ? "given back to the freelist" : "kept until the process exits" );
 }
 
 /* Total bytes reserved from the pool TAIL by NtAllocateVirtualMemoryEx for
@@ -5052,13 +5225,39 @@ void ios_resolve_fex_exports( void )
 static struct { void *peb; unsigned int (*cb)(void *, unsigned long long *, unsigned int *, unsigned int *); }
     ios_hold_release[IOS_HOLD_RELEASE_MAX];
 static int ios_hold_release_n;
+/* ml-er3: register, lookup and drop all take this (register had no lock) */
+static pthread_mutex_t ios_hold_release_lock = PTHREAD_MUTEX_INITIALIZER;
 
 unsigned int (*ios_hold_release_lookup(void *peb))(void *, unsigned long long *, unsigned int *, unsigned int *)
 {
+    unsigned int (*cb)(void *, unsigned long long *, unsigned int *, unsigned int *) = NULL;
     int i;
+    pthread_mutex_lock( &ios_hold_release_lock );
     for (i = 0; i < ios_hold_release_n; i++)
-        if (ios_hold_release[i].peb == peb) return ios_hold_release[i].cb;
-    return NULL;
+        if (ios_hold_release[i].peb == peb) { cb = ios_hold_release[i].cb; break; }
+    pthread_mutex_unlock( &ios_hold_release_lock );
+    return cb;
+}
+
+/* ml-er3: an exited process's entry goes (called from ios_jit_reclaim_process,
+ * before its pool copy, where the callback's code lives, is reclaimed). The
+ * last entry moves into the hole. Off with MADEIRA_SLOT_REUSE=0. */
+static void ios_hold_release_drop( void *peb )
+{
+    extern int ios_slot_reuse_on(void);
+    int i;
+    if (!peb || !ios_slot_reuse_on()) return;
+    pthread_mutex_lock( &ios_hold_release_lock );
+    for (i = 0; i < ios_hold_release_n; i++)
+        if (ios_hold_release[i].peb == peb)
+        {
+            ios_hold_release[i] = ios_hold_release[--ios_hold_release_n];
+            ios_hold_release[ios_hold_release_n].peb = NULL;
+            ios_hold_release[ios_hold_release_n].cb  = NULL;
+            dprintf(2, "[hold-release] ml-er3 dropped peb=%p (%d live)\n", peb, ios_hold_release_n);
+            break;
+        }
+    pthread_mutex_unlock( &ios_hold_release_lock );
 }
 
 struct ios_register_hold_release_args
@@ -5081,24 +5280,29 @@ NTSTATUS unixcall_ios_register_hold_release(void *args)
                 p ? p->peb : NULL, p ? p->callback : NULL);
         return STATUS_INVALID_PARAMETER;
     }
+    pthread_mutex_lock( &ios_hold_release_lock );   /* ml-er3 */
     for (i = 0; i < ios_hold_release_n; i++)
         if (ios_hold_release[i].peb == p->peb)
         {
             ios_hold_release[i].cb = p->callback;
+            pthread_mutex_unlock( &ios_hold_release_lock );
             dprintf(2, "[hold-release] ml618 re-registered peb=%p cb=%p slot=%d\n", p->peb, p->callback, i);
             return STATUS_SUCCESS;
         }
     if (ios_hold_release_n >= IOS_HOLD_RELEASE_MAX)
     {
+        pthread_mutex_unlock( &ios_hold_release_lock );
         dprintf(2, "[hold-release] ml618 TABLE FULL (%d) — peb=%p will leak holds\n",
-                ios_hold_release_n, p->peb);
+                IOS_HOLD_RELEASE_MAX, p->peb);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     ios_hold_release[ios_hold_release_n].peb = p->peb;
     ios_hold_release[ios_hold_release_n].cb  = p->callback;
     ios_hold_release_n++;
+    i = ios_hold_release_n;
+    pthread_mutex_unlock( &ios_hold_release_lock );
     dprintf(2, "[hold-release] ml618 registered peb=%p cb=%p (%d live)\n",
-            p->peb, p->callback, ios_hold_release_n);
+            p->peb, p->callback, i);
     return STATUS_SUCCESS;
 }
 
@@ -5285,6 +5489,9 @@ void ios_mono_alias_publish( uint64_t guest_rx, uint64_t host_rw, uint64_t size 
     {
         if (b->aliases[i].guest_rx != guest_rx) continue;
         __atomic_add_fetch( &b->aliases[i].generation, 1, __ATOMIC_RELEASE );   /* -> even, readers miss */
+        /* ml-erE014: release orders only what came BEFORE the bump; this fence keeps the two field
+         * stores below from becoming visible before the even generation (Linux smp_wmb). */
+        __atomic_thread_fence( __ATOMIC_RELEASE );
         b->aliases[i].host_rw = host_rw;
         b->aliases[i].size    = size;
         __atomic_add_fetch( &b->aliases[i].generation, 1, __ATOMIC_RELEASE );   /* -> odd, live again */
@@ -5461,7 +5668,26 @@ int ios_jit_anon_alias_add(void *user_va, size_t size, void *jit_rw_alias)
         }
         idx = ios_jit_anon_alias_count;
     }
-    ios_jit_anon_aliases[idx].user_va_end = (uintptr_t)user_va + size;
+    /* ml-erE021: an ml625 REPLACE reuses a LIVE slot. It was counted as a reclaimed tombstone
+     * and a new live slot, so live/tombstones in the census and FULL lines grew on every
+     * replace. And the end was written before the key: a lock-free lookup could match the
+     * old user_va (a replace) or user_va 0 (a retired slot: any address below the end) with
+     * the new end. A live slot now closes its range first (end 0 matches nothing, the order
+     * the retire paths use) and the end is written last, after the key.
+     * env.MADEIRA_ALIAS_REPLACE_ORDER = 0 keeps the old write order (read once). */
+    const int was_live = idx < ios_jit_anon_alias_count && ios_jit_anon_aliases[idx].user_va;
+    static int end_last = -1;
+    if (end_last < 0)
+    {
+        const char *e = getenv( "MADEIRA_ALIAS_REPLACE_ORDER" );
+        end_last = !(e && !strcmp( e, "0" ));
+    }
+    if (end_last && was_live)
+    {
+        ios_jit_anon_aliases[idx].user_va_end = 0;
+        __sync_synchronize();
+    }
+    if (!end_last) ios_jit_anon_aliases[idx].user_va_end = (uintptr_t)user_va + size;
     ios_jit_anon_aliases[idx].jit_rw_alias = (uintptr_t)jit_rw_alias;
     ios_jit_anon_aliases[idx].jit_rx_alias = 0;  /* set via _set_rx */
     __sync_synchronize();
@@ -5470,10 +5696,15 @@ int ios_jit_anon_alias_add(void *user_va, size_t size, void *jit_rw_alias)
     if (ios_jit_anon_aliases[idx].user_va && ios_jit_anon_aliases[idx].user_va != (uintptr_t)user_va)
         ios_mono_alias_retire( ios_jit_anon_aliases[idx].user_va );
     ios_jit_anon_aliases[idx].user_va = (uintptr_t)user_va;
+    if (end_last)
+    {
+        __sync_synchronize();
+        ios_jit_anon_aliases[idx].user_va_end = (uintptr_t)user_va + size;   /* ml-erE021: end last */
+    }
     ios_mono_alias_publish( (uintptr_t)user_va, (uintptr_t)jit_rw_alias, size );
     if (idx == ios_jit_anon_alias_count) ios_jit_anon_alias_count = idx + 1;
-    else ios_jit_anon_alias_tombstones++;   /* reclaimed a retired slot */
-    if (++ios_jit_anon_alias_live > ios_jit_anon_alias_hiwater)
+    else if (!was_live) ios_jit_anon_alias_tombstones++;   /* reclaimed a retired slot; ml-erE021: not a replace */
+    if (!was_live && ++ios_jit_anon_alias_live > ios_jit_anon_alias_hiwater)   /* ml-erE021: a replace adds no live slot */
         ios_jit_anon_alias_hiwater = ios_jit_anon_alias_live;
     {
         /* Periodic census so the ceiling is never a surprise again. */
@@ -5648,6 +5879,80 @@ void ios_jit_anon_alias_set_rx(void *user_va, void *jit_rx_alias)
     }
 }
 
+/* An empty alias slot other than skip1 and skip2, appending one if none is
+ * free; -1 when the table is full. ios_pool_lock is held. */
+static int ios_jit_anon_alias_free_slot_locked( int skip1, int skip2 )
+{
+    int k;
+
+    for (k = 0; k < ios_jit_anon_alias_count; k++)
+        if (k != skip1 && k != skip2 && !ios_jit_anon_aliases[k].user_va) return k;
+    if (ios_jit_anon_alias_count >= IOS_JIT_MAX_ANON_ALIASES) return -1;
+    return ios_jit_anon_alias_count++;
+}
+
+/* PLA-205: a MEM_RELEASE ends the anonymous JIT aliases of the memory it frees.
+ * An entry left behind outlived its memory: a later allocation at the same
+ * address was forced read-only (ml638 in set_protection), its stores were
+ * emulated into the dead pool slot, and the new memory read as zeros. An entry
+ * inside [base, base + size) is retired; one the range covers in part keeps
+ * the pages outside it as new entries, written before the old entry is retired,
+ * so a lock-free reader always finds an entry that maps an address to the same
+ * pool byte. With no slot for a remainder the entry is kept whole, as before.
+ * The pool range is not returned. A MEM_DECOMMIT keeps its alias: the mapping
+ * stays, and decommit_pages zeroes through it. virtual_mutex is held. */
+static void ios_jit_anon_alias_release( const void *base, size_t size )
+{
+    static unsigned int release_n;
+    uintptr_t lo = (uintptr_t)base, hi = lo + size;
+    int i, n;
+
+    if (!size || !PP_FIX_ON( "jit-alias-release" )) return;
+    pthread_mutex_lock( &ios_pool_lock );
+    n = ios_jit_anon_alias_count;
+    for (i = 0; i < n; i++)
+    {
+        struct ios_jit_anon_alias old = ios_jit_anon_aliases[i];
+        uintptr_t keep_lo[2], keep_hi[2];
+        int slot[2] = { -1, -1 }, pieces = 0, keeps_base = 0, p;
+
+        if (!old.user_va || old.user_va >= hi || old.user_va_end <= lo) continue;
+        if (old.user_va < lo) { keep_lo[pieces] = old.user_va; keep_hi[pieces++] = lo; keeps_base = 1; }
+        if (old.user_va_end > hi) { keep_lo[pieces] = hi; keep_hi[pieces++] = old.user_va_end; }
+        if (pieces > 0) slot[0] = ios_jit_anon_alias_free_slot_locked( i, -1 );
+        if (pieces > 1 && slot[0] >= 0) slot[1] = ios_jit_anon_alias_free_slot_locked( i, slot[0] );
+        if (slot[pieces > 1 ? 1 : 0] < 0 && pieces)
+        {
+            dprintf( 2, "[jit-alias] PLA-205 release %p+0x%lx: entry %d %p..%p KEPT whole, "
+                        "no slot for its remainder\n", base, (unsigned long)size, i,
+                     (void *)old.user_va, (void *)old.user_va_end );
+            continue;
+        }
+        for (p = 0; p < pieces; p++)
+        {
+            struct ios_jit_anon_alias *e = &ios_jit_anon_aliases[slot[p]];
+            uintptr_t delta = keep_lo[p] - old.user_va;
+
+            e->user_va_end = keep_hi[p];
+            e->jit_rw_alias = old.jit_rw_alias + delta;
+            e->jit_rx_alias = old.jit_rx_alias ? old.jit_rx_alias + delta : 0;
+            __sync_synchronize();
+            e->user_va = keep_lo[p];
+            ios_mono_alias_publish( keep_lo[p], e->jit_rw_alias, keep_hi[p] - keep_lo[p] );
+        }
+        ios_jit_anon_aliases[i].user_va_end = 0;
+        __sync_synchronize();
+        /* a remainder at the old base already took over its Mono bridge entry */
+        if (!keeps_base) ios_mono_alias_retire( old.user_va );
+        ios_jit_anon_aliases[i].user_va = 0;
+        if (++release_n <= 32 || !(release_n % 256))
+            dprintf( 2, "[jit-alias] PLA-205 release #%u %p+0x%lx: entry %d %p..%p rw=%p retired, "
+                        "%d remainder(s) kept\n", release_n, base, (unsigned long)size, i,
+                     (void *)old.user_va, (void *)old.user_va_end, (void *)old.jit_rw_alias, pieces );
+    }
+    pthread_mutex_unlock( &ios_pool_lock );
+}
+
 uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr)
 {
     int n = ios_jit_anon_alias_count;
@@ -5675,6 +5980,37 @@ uintptr_t ios_jit_anon_alias_lookup_rx(uintptr_t fault_addr)
         }
     }
     return 0;
+}
+
+/* ml-erE033: the two DIR64 loops over a pool image copy (the first copy in the
+ * mprotect(PROT_EXEC) path, and the per-process copy) wrote at block_rva + offset with
+ * no test against the image size, so a malformed or packed image could make them
+ * write past its copy into the next pool tenant. They now keep the reloc directory
+ * inside the image, process only the entries of a block that fit in the directory,
+ * and skip (and count) a fixup whose 8 bytes do not lie inside the image, the same
+ * kind of checks upstream Wine makes in its relocation loop (get_data_dir and the
+ * VirtualAddress < total_size test, dlls/ntdll/unix/virtual.c). env.MADEIRA_RELOC_BOUNDS = 0
+ * turns the checks off (read once). */
+static int ios_reloc_bounds_on( void )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_RELOC_BOUNDS" );
+        on = !(e && !strcmp( e, "0" ));
+    }
+    return on;
+}
+static void ios_reloc_bounds_log( const char *who, const void *image, size_t image_size,
+                                  unsigned int reloc_rva, unsigned int reloc_sz, int skipped, int cut )
+{
+    static unsigned said;
+    if (!skipped && !cut) return;
+    if (__sync_fetch_and_add( &said, 1 ) < 16)
+        dprintf( 2, "[reloc] ml-erE033 %s: image %p+0x%lx reloc dir 0x%x+0x%x: %d DIR64 fixup(s) "
+                    "outside the image skipped, %d cut(s) to the directory or image "
+                    "(env.MADEIRA_RELOC_BOUNDS = 0 turns this off)\n",
+                 who, image, (unsigned long)image_size, reloc_rva, reloc_sz, skipped, cut );
 }
 
 void ios_jit_set_reloc_info(void *pe_base, uint64_t pe_image_base, intptr_t delta,
@@ -5889,6 +6225,39 @@ static int ios_iat_sync_pick_mapping( uintptr_t rgn_start, uintptr_t rgn_end, vo
         if (!ios_jit_mappings[i].owner_peb && fallback < 0) fallback = i;
     }
     return fallback >= 0 ? fallback : first;
+}
+
+/* ml-erE034: NtProtectVirtualMemory's IAT sync runs after virtual_mutex is
+ * released and used to read ios_jit_mappings[idx] again at every step. Pool
+ * reclaim (ios_jit_reclaim_process, which takes only ios_pool_lock) and the
+ * stale-overlap purge tombstone a slot at any time, and ios_jit_add_mapping
+ * hands a tombstoned slot to the next image at once, so a sync that raced with
+ * that took the reloc table and jit_base of ANOTHER image and re-applied DIR64
+ * fixups into that image's live pool copy. The sync now reads the entry once
+ * (the caller's snapshot) and checks before each write stage that the slot
+ * still holds the same pe_base, jit_base and size; when it does not, the rest
+ * of that sync is dropped (the image it was for is gone). Writes already made
+ * went to the old copy, which reclaim keeps intact for the reuse grace.
+ * env MADEIRA_IAT_SYNC_SLOT_CHECK=0 turns the checks off (read once). */
+static int ios_iat_sync_slot_same( int idx, uintptr_t pe, const void *jit, size_t size, const char *stage,
+                                   const void *rgn, size_t rgn_size )
+{
+    static int on = -1;
+    static unsigned said;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_IAT_SYNC_SLOT_CHECK" );
+        on = !(e && !strcmp( e, "0" ));
+    }
+    if (!on) return 1;
+    __sync_synchronize();
+    if ((uintptr_t)ios_jit_mappings[idx].pe_base == pe && ios_jit_mappings[idx].jit_base == jit &&
+        ios_jit_mappings[idx].size == size) return 1;
+    if (__atomic_fetch_add( &said, 1, __ATOMIC_RELAXED ) < 16)
+        dprintf( 2, "[iat-sync] ml-erE034 slot %d (image %p jit %p) changed %s of %p+0x%lx: rest of the sync dropped\n",
+                 idx, (void *)pe, jit, stage, rgn, (unsigned long)rgn_size );
+    return 0;
 }
 
 /* image-patch-test:begin (tests/host/check-image-patch-trace.py) */
@@ -6131,30 +6500,55 @@ int ios_jit_patch_stale_pointer(unsigned long long stale_va)
      * risk on data-heavy x86 guests). */
     if (!patched && !getenv("MADEIRA_NO_HEAL_ESCALATE"))
     {
+        /* ml-erE018: this scan read the mapping table and wrote pool RW memory with no lock, so
+         * ios_jit_reclaim_process or a window purge (both under ios_pool_lock) could tombstone a
+         * slot and free its range in the middle of a copy's scan, and the rewrite then landed in
+         * whatever took that range. Each copy is now scanned under ios_pool_lock, with the slot
+         * read after the lock is taken; the lock is dropped between copies so a pool allocation
+         * waits for one copy's scan at most. The heal thread holds no other lock here, and the
+         * translate/owner helpers below are lock-free. env.MADEIRA_HEAL_ESCALATE_LOCK = 0 scans
+         * without the lock as before (read once). */
+        static int esc_lock = -1;
+        if (esc_lock < 0)
+        {
+            const char *e = getenv( "MADEIRA_HEAL_ESCALATE_LOCK" );
+            esc_lock = !(e && !strcmp( e, "0" ));
+        }
         for (i = 0; i < ios_jit_mapping_count; i++)
         {
             void *range_owner, *range_target;
-            uintptr_t pool_off = (uintptr_t)ios_jit_mappings[i].jit_base
-                               - (uintptr_t)ios_jit_rx_base_global;
-            unsigned char *rw_img = (unsigned char *)ios_jit_rw_base_global + pool_off;
-            size_t tx_start = ios_jit_mappings[i].text_offset;
-            size_t tx_end   = tx_start + ios_jit_mappings[i].text_size;
-            uint64_t *p   = (uint64_t *)rw_img;
-            uint64_t *end = (uint64_t *)(rw_img + (ios_jit_mappings[i].size & ~(size_t)7));
-            if (!ios_jit_mappings[i].pe_base || !ios_jit_mappings[i].size) continue;
-            if (!ios_heal_range_owner( i, (uintptr_t)stale_va, &range_owner )) continue;
-            range_target = ios_jit_translate_addr_for_owner( (void *)(uintptr_t)stale_va, range_owner );
-            if (range_target == (void *)(uintptr_t)stale_va) continue;
-            for (; p < end; p++)
+            uintptr_t pool_off;
+            unsigned char *rw_img;
+            size_t tx_start, tx_end;
+            uint64_t *p, *end;
+            if (esc_lock) pthread_mutex_lock( &ios_pool_lock );   /* ml-erE018 */
+            pool_off = (uintptr_t)ios_jit_mappings[i].jit_base - (uintptr_t)ios_jit_rx_base_global;
+            rw_img   = (unsigned char *)ios_jit_rw_base_global + pool_off;
+            tx_start = ios_jit_mappings[i].text_offset;
+            tx_end   = tx_start + ios_jit_mappings[i].text_size;
+            p   = (uint64_t *)rw_img;
+            end = (uint64_t *)(rw_img + (ios_jit_mappings[i].size & ~(size_t)7));
+            if (!ios_jit_mappings[i].pe_base || !ios_jit_mappings[i].size ||
+                !ios_heal_range_owner( i, (uintptr_t)stale_va, &range_owner ))
             {
-                size_t off = (size_t)((unsigned char *)p - rw_img);
-                if (ios_jit_mappings[i].text_size && off >= tx_start && off < tx_end) continue;
-                if (*p == stale_va)
+                if (esc_lock) pthread_mutex_unlock( &ios_pool_lock );
+                continue;
+            }
+            range_target = ios_jit_translate_addr_for_owner( (void *)(uintptr_t)stale_va, range_owner );
+            if (range_target != (void *)(uintptr_t)stale_va)
+            {
+                for (; p < end; p++)
                 {
-                    *p = (uint64_t)(uintptr_t)range_target;
-                    patched++;
+                    size_t off = (size_t)((unsigned char *)p - rw_img);
+                    if (ios_jit_mappings[i].text_size && off >= tx_start && off < tx_end) continue;
+                    if (*p == stale_va)
+                    {
+                        *p = (uint64_t)(uintptr_t)range_target;
+                        patched++;
+                    }
                 }
             }
+            if (esc_lock) pthread_mutex_unlock( &ios_pool_lock );
         }
         if (patched)
             fprintf(stderr, "[stale-heal] 0x%llx ESCALATED: rewrote %d data slot(s) outside IATs\n",
@@ -8060,6 +8454,17 @@ int ios_jit_patch_x18(char *text_rw, char *text_rx, size_t text_size,
         int rm = (insn >> 16) & 0x1f;
         (void)rn; (void)rm;
 
+        /* Playport (madeira-unix 0001): MOV xzr, x18 is a no-op (clang emits one for a
+         * discarded TEB read). In the TEB-load sequence below register 31 is SP for the
+         * AND (immediate) and the LDR base, so its trampoline would set sp = 0. Replace it
+         * with a NOP and emit no trampoline. env.MADEIRA_PP_OFF = x18-xzr turns it off. */
+        if (role == X18_ROLE_RM && (insn & 0xFFE0FFE0) == 0xAA0003E0 && rm == 18 && rt == 31 &&
+            PP_FIX_ON( "x18-xzr" ))
+        {
+            *(uint32_t *)(text_rw + i) = 0xd503201f;   /* NOP */
+            continue;
+        }
+
         /* Check trampoline space (max 6 instructions = 24 bytes per trampoline) */
         if (tramp_off + 24 > tramp_size)
         {
@@ -8888,9 +9293,14 @@ static struct { uint64_t base; uint64_t size; unsigned tid; unsigned freed; unsi
 static unsigned ios_steer_n;
 static unsigned char ios_tid_dead[8192];   /* bitmap, indexed by wine tid */
 
+/* ml-erE179: the bitmap is written by exiting threads (ios_thread_died, thread_ios.c) and by the
+ * steer path (ios_thread_alive) with no lock, and eight tids share a byte. A plain |= / &= could
+ * write back a stale byte and undo another thread's bit: a live thread read as dead would get its
+ * steered arena released under it (see ml181 below). Atomic read-modify-write, same result. */
 void ios_thread_died( unsigned tid )
 {
-    if (tid < sizeof(ios_tid_dead) * 8) ios_tid_dead[tid >> 3] |= (1u << (tid & 7));
+    if (tid < sizeof(ios_tid_dead) * 8)
+        __atomic_fetch_or( &ios_tid_dead[tid >> 3], (unsigned char)(1u << (tid & 7)), __ATOMIC_RELAXED );   /* ml-erE179 */
 }
 
 /* ml181 BUG FIX (mine). Wine thread ids are SMALL AND RECYCLED (0x74, 0x98, 0xbc ...).
@@ -8902,13 +9312,14 @@ void ios_thread_died( unsigned tid )
  * tid proves itself alive by making a reservation. */
 static void ios_thread_alive( unsigned tid )
 {
-    if (tid < sizeof(ios_tid_dead) * 8) ios_tid_dead[tid >> 3] &= ~(1u << (tid & 7));
+    if (tid < sizeof(ios_tid_dead) * 8)
+        __atomic_fetch_and( &ios_tid_dead[tid >> 3], (unsigned char)~(1u << (tid & 7)), __ATOMIC_RELAXED );   /* ml-erE179 */
 }
 
 static int ios_tid_is_dead( unsigned tid )
 {
     if (tid >= sizeof(ios_tid_dead) * 8) return 0;
-    return (ios_tid_dead[tid >> 3] >> (tid & 7)) & 1;
+    return (__atomic_load_n( &ios_tid_dead[tid >> 3], __ATOMIC_RELAXED ) >> (tid & 7)) & 1;   /* ml-erE179 */
 }
 
 /* Release every steered range whose owning thread has exited. Returns bytes freed.
@@ -14163,6 +14574,7 @@ void ios_jit_reclaim_process( void *peb )
      * map anywhere would call freed (later reused) code. Drop the callback:
      * the next emulator to register gets the whole table from its drain. */
     ios_alias_cb_drop( peb );   /* madeira-bcd: its per-process callback too */
+    ios_hold_release_drop( peb );   /* ml-er3: and its hold-release callback */
     if (peb == ios_jit_alias_pushback_peb && ios_jit_alias_pushback_cb)
     {
         dprintf(2, "[alias-push] peb=%p exits while its emulator receives the alias pushes: "
@@ -14322,7 +14734,7 @@ void ios_jit_reclaim_process( void *peb )
          * purged here: laggard exit threads may still run this range during
          * the grace window. */
         {
-            size_t r_off[16], r_size[16];
+            size_t r_off[16], r_size[16], put_bytes = 0;   /* ml-erE020: bytes actually put */
             int r, nr = 1, put = 0;
 
             r_off[0] = off;
@@ -14333,10 +14745,20 @@ void ios_jit_reclaim_process( void *peb )
             for (r = 0; r < nr; r++)
                 if (ios_pool_free_put( ios_pool_freelist, &ios_pool_free_count, IOS_POOL_FREE_MAX,
                                        r_off[r], r_size[r], time( NULL ), ios_pool_range_clean ))
+                {
                     put = 1;
-                else dprintf(2, "[jit-pool] freelist FULL — leaking range off=0x%lx size=0x%lx\n",
-                             (unsigned long)r_off[r], (unsigned long)r_size[r]);
-            if (put) { total += size; ranges++; }
+                    put_bytes += r_size[r];
+                }
+                else
+                {
+                    ios_pool_full_lost += r_size[r];   /* ml-erE020 */
+                    dprintf(2, "[jit-pool] freelist FULL (%d) — leaking range off=0x%lx size=0x%lx "
+                            "(0x%lx lost this session)\n", IOS_POOL_FREE_MAX, (unsigned long)r_off[r],
+                            (unsigned long)r_size[r], (unsigned long)ios_pool_full_lost);
+                }
+            /* ml-erE020: count what went on the list, not the whole range (the
+             * RECLAIM line over-reported when runs were dropped) */
+            if (put) { total += put_bytes; ranges++; }
         }
 
         /* Remove ledger entry (swap-with-last). */
@@ -16446,6 +16868,22 @@ static void ios_stale_image_log( const char *fn, const void *base, size_t size )
     dprintf( 2, "[stale-image] #%d %s: the view %p+0x%lx can no longer be read (unmapped while it was being copied); "
                 "the copy is skipped, tid=%04x\n", logged, fn, base, (unsigned long)size,
              teb ? (unsigned)(ULONG_PTR)teb->ClientId.UniqueThread : 0u );
+}
+
+/* ml-erE029: env.MADEIRA_STALE_IMAGE_GIVE_BACK, read once. 1 (default): an image that went stale between
+ * the pool allocation and the copy gives its new range back (mprotect_exec). "0": the range stays allocated
+ * until the process exits, as before. */
+static int ios_stale_image_give_back_on( void )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_STALE_IMAGE_GIVE_BACK" );
+        on = (e && !strcmp( e, "0" )) ? 0 : 1;
+        if (!on) dprintf( 2, "[stale-image] ml-erE029 MADEIRA_STALE_IMAGE_GIVE_BACK=0: a stale image's new pool "
+                             "range is kept until the process exits (old behaviour)\n" );
+    }
+    return on;
 }
 
 const char *ios_pe_module_name( const void *image_base, size_t image_size )
@@ -19879,7 +20317,7 @@ static int ios_x64_rwx_plain_mode(void)
     }
     if (cached != -2 && !reread) return cached;
     s = getenv( "MADEIRA_X64_RWX_PLAIN" );
-    v = !s || !*s ? -1 : (*s == '0') ? 0 : 1;
+    v = !s ? -1 : !strcmp( s, "1" ) ? 1 : !strcmp( s, "0" ) ? 0 : -1;   /* ml-er9: "1" on, "0" off, else auto (was: all but "0" on) */
     if (v != cached)
     {
         cached = v;
@@ -21181,13 +21619,13 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                     }
                 }
 
-                size_t offset = ios_pool_alloc_range(alloc_size, jit_pool_size - ios_jit_tail_reserved);
+                size_t offset = ios_pool_alloc_range_vm(alloc_size, jit_pool_size - ios_jit_tail_reserved, 0); /* ml-er5 */
                 if (offset == (size_t)-1)
                 {
                     /* pool-tail-for-head: a free FEX code buffer may hold the space the head lacks */
                     ios_tail_carve_census_once( "anon RWX", alloc_size );
                     if (ios_pool_tail_for_head( alloc_size, "anon RWX" ))
-                        offset = ios_pool_alloc_range(alloc_size, jit_pool_size - ios_jit_tail_reserved);
+                        offset = ios_pool_alloc_range_vm(alloc_size, jit_pool_size - ios_jit_tail_reserved, 0); /* ml-er5 */
                 }
                 if (offset == (size_t)-1)
                 {
@@ -21265,6 +21703,16 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                     ERR("iOS JIT: anon RWX vm_remap failed kr=%d %p+0x%lx\n",
                         kr, base, (unsigned long)alloc_size);
                     mprotect( base, size, PROT_READ );
+                    if (ios_rwx_fail_honest())
+                    {
+                        /* ml-er8: the remap did not happen, so nothing maps the range: give it back
+                         * and fail like the refused paths above (env.MADEIRA_RWX_FAIL_HONEST=0: success) */
+                        dprintf(2, "[jit-pool] ml-er8 anon RWX %p+0x%lx vm_remap kr=%d: failing the request\n",
+                                base, (unsigned long)alloc_size, kr);
+                        ios_pool_unalloc_range( offset, alloc_size );
+                        errno = ENOMEM;
+                        return -1;
+                    }
                     return 0;
                 }
 
@@ -21280,6 +21728,18 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                     {
                         ERR("iOS JIT: anon RWX vm_protect(R+X) failed kr=%d %p+0x%lx\n",
                             pkr, base, (unsigned long)alloc_size);
+                        if (ios_rwx_fail_honest())
+                        {
+                            /* ml-er8: not executable, so not registered as code. `base` now maps the
+                             * pool range, so the range is not given back here: it stays in the ledger
+                             * until the process exits, as on the ml630 register failure below. */
+                            dprintf(2, "[jit-pool] ml-er8 anon RWX %p+0x%lx vm_protect(R+X) kr=%d: failing the "
+                                       "request (pool off=0x%lx kept until the process exits)\n",
+                                    base, (unsigned long)alloc_size, pkr, (unsigned long)offset);
+                            mprotect( base, size, PROT_READ );
+                            errno = ENOMEM;
+                            return -1;
+                        }
                     }
                 }
 
@@ -21475,16 +21935,16 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                             (unsigned long)image_size, reload_pe, (unsigned long)reload_size,
                             (unsigned long)(image_alloc + tramp_prealloc));
                 reload_jit = NULL;
-                offset = ios_pool_alloc_range_tagged(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag);
+                offset = ios_pool_alloc_range_vm(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag); /* ml-er5 */
                 if (offset == (size_t)-1) offset = ios_pool_low_image_range( alloc_size );
                 if (offset == (size_t)-1 && ios_pool_recycle_code_range( alloc_size ))
-                    offset = ios_pool_alloc_range_tagged(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag);
+                    offset = ios_pool_alloc_range_vm(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag); /* ml-er5 */
                 if (offset == (size_t)-1)
                 {
                     /* pool-tail-for-head: a free FEX code buffer may hold the space the head lacks */
                     ios_tail_carve_census_once( "image", alloc_size );
                     if (ios_pool_tail_for_head( alloc_size, "image" ))
-                        offset = ios_pool_alloc_range_tagged(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag);
+                        offset = ios_pool_alloc_range_vm(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag); /* ml-er5 */
                 }
             }
             if (!reload_jit && offset != (size_t)-1 && data_delta)
@@ -21517,10 +21977,15 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
              * This preserves ADRP-based PC-relative references between sections. */
             /* [stale-image] second probe, right before the copy: the allocation above is the longest wait in
              * this function. The range just taken stays allocated (there is no release for a range that is not
-             * registered yet); the load fails like an exhausted pool instead of the thread faulting. */
+             * registered yet); the load fails like an exhausted pool instead of the thread faulting.
+             * ml-erE029: a range this call just took (not an in-place reload, whose range stays the process's)
+             * now goes back through ios_pool_unalloc_range (rwx-fail-honest, ml-er8): nothing maps or runs it
+             * yet. env.MADEIRA_STALE_IMAGE_GIVE_BACK=0 keeps it allocated until the process exits (old). */
             if (!ios_image_view_readable( image_base, image_size ))
             {
                 ios_stale_image_log( "mprotect_exec (before the copy)", image_base, image_size );
+                if (!reload_jit && ios_stale_image_give_back_on())   /* ml-erE029 */
+                    ios_pool_unalloc_range( offset - data_delta, alloc_size );
                 mprotect( base, size, PROT_READ );
                 errno = ENOMEM;
                 return -1;
@@ -21890,6 +22355,16 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 
                     unsigned int reloc_rva = *(unsigned int *)(rw_image + pe_off + 0xB0);
                     unsigned int reloc_sz  = *(unsigned int *)(rw_image + pe_off + 0xB4);
+                    const int rb_on = ios_reloc_bounds_on();   /* ml-erE033 */
+                    int rb_skipped = 0, rb_cut = 0;
+
+                    /* ml-erE033: keep the directory inside the image (it is also stored below) */
+                    if (rb_on && reloc_rva && reloc_sz &&
+                        ((size_t)reloc_rva >= image_size || reloc_sz > image_size - reloc_rva))
+                    {
+                        rb_cut++;
+                        reloc_sz = (size_t)reloc_rva >= image_size ? 0 : (unsigned int)(image_size - reloc_rva);
+                    }
 
                     if (reloc_rva && reloc_sz && delta)
                     {
@@ -21902,14 +22377,21 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 
                         while (block < reloc_data + reloc_sz)
                         {
-                            unsigned int block_rva  = *(unsigned int *)block;
-                            unsigned int block_size = *(unsigned int *)(block + 4);
+                            unsigned int block_rva, block_size;
                             int j, num_entries;
                             unsigned short *entries;
 
+                            if (rb_on && reloc_data + reloc_sz - block < 8) break;   /* ml-erE033: no room for a block header */
+                            block_rva  = *(unsigned int *)block;
+                            block_size = *(unsigned int *)(block + 4);
                             if (!block_size || block_size < 8) break;
 
                             num_entries = (block_size - 8) / 2;
+                            if (rb_on && block_size > (size_t)(reloc_data + reloc_sz - block))   /* ml-erE033 */
+                            {
+                                rb_cut++;
+                                num_entries = (int)(((size_t)(reloc_data + reloc_sz - block) - 8) / 2);
+                            }
                             entries = (unsigned short *)(block + 8);
 
                             for (j = 0; j < num_entries; j++)
@@ -21921,8 +22403,15 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 
                                 if (type == 10)  /* IMAGE_REL_BASED_DIR64 */
                                 {
-                                    uint64_t *fixup = (uint64_t *)(rw_image + block_rva + off);
-                                    uint64_t val = *fixup;
+                                    uint64_t *fixup;
+                                    uint64_t val;
+                                    if (rb_on && (size_t)block_rva + off + 8 > image_size)   /* ml-erE033 */
+                                    {
+                                        rb_skipped++;
+                                        continue;
+                                    }
+                                    fixup = (uint64_t *)(rw_image + block_rva + off);
+                                    val = *fixup;
                                     if (val >= pe_image_base && val < pe_image_base + image_size)
                                     {
                                         *fixup += delta;
@@ -21953,6 +22442,8 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                         ERR("iOS JIT:   applied %d DIR64 fixups (delta=0x%lx)\n",
                             fixup_count, (long)delta);
                     }
+                    ios_reloc_bounds_log( "pool copy", image_base, image_size, reloc_rva,
+                                          *(unsigned int *)(rw_image + pe_off + 0xB4), rb_skipped, rb_cut );
 
                     /* Store relocation info for later IAT sync re-application */
                     ios_jit_set_reloc_info(image_base, pe_image_base, delta,
@@ -22365,24 +22856,43 @@ int ios_jit_copy_module_for_child(void *module_addr, void *child_peb)
     /* DIR64 relocations with the child's delta. The unix view is
      * unrelocated (values at PE ImageBase); the range check preserves
      * runtime-written unix addresses (dispatchers, hooks). */
-    if (m->reloc_rva && m->reloc_size)
+    if (m->reloc_rva && m->reloc_size &&
+        !(ios_reloc_bounds_on() && (size_t)m->reloc_rva >= m->size))   /* ml-erE033 */
     {
-        char *reloc = rw_dest + m->reloc_rva;
-        char *reloc_end = reloc + m->reloc_size;
+        const int rb_on = ios_reloc_bounds_on();
+        int rb_skipped = 0, rb_cut = 0;
+        size_t rsz = m->reloc_size;
+        char *reloc, *reloc_end;
         int fixups = 0;
+        if (rb_on && rsz > m->size - m->reloc_rva) { rb_cut++; rsz = m->size - m->reloc_rva; }   /* ml-erE033 */
+        reloc = rw_dest + m->reloc_rva;
+        reloc_end = reloc + rsz;
         while (reloc < reloc_end)
         {
-            unsigned int block_rva = *(unsigned int *)reloc;
-            unsigned int block_size = *(unsigned int *)(reloc + 4);
+            unsigned int block_rva, block_size;
             unsigned short *entries = (unsigned short *)(reloc + 8);
             int j, num;
+            if (rb_on && reloc_end - reloc < 8) break;   /* ml-erE033: no room for a block header */
+            block_rva = *(unsigned int *)reloc;
+            block_size = *(unsigned int *)(reloc + 4);
             if (!block_size || block_size < 8) break;
             num = (block_size - 8) / 2;
+            if (rb_on && block_size > (size_t)(reloc_end - reloc))   /* ml-erE033 */
+            {
+                rb_cut++;
+                num = (int)(((size_t)(reloc_end - reloc) - 8) / 2);
+            }
             for (j = 0; j < num; j++)
             {
                 if ((entries[j] >> 12) == 10)  /* IMAGE_REL_BASED_DIR64 */
                 {
-                    uint64_t *fixup = (uint64_t *)(rw_dest + block_rva + (entries[j] & 0xFFF));
+                    uint64_t *fixup;
+                    if (rb_on && (size_t)block_rva + (entries[j] & 0xFFF) + 8 > m->size)   /* ml-erE033 */
+                    {
+                        rb_skipped++;
+                        continue;
+                    }
+                    fixup = (uint64_t *)(rw_dest + block_rva + (entries[j] & 0xFFF));
                     if (*fixup >= pe_image_base && *fixup < pe_image_base + m->size)
                     {
                         *fixup += child_delta;
@@ -22394,6 +22904,8 @@ int ios_jit_copy_module_for_child(void *module_addr, void *child_peb)
         }
         dprintf(2, "[child-ntdll] applied %d DIR64 fixups (delta=0x%lx)\n",
                 fixups, (long)child_delta);
+        ios_reloc_bounds_log( "per-process copy", m->pe_base, m->size, m->reloc_rva, m->reloc_size,
+                              rb_skipped, rb_cut );
     }
 
     /* Pool-pointer sweep: unix-side code wrote a few slots with PARENT-POOL
@@ -23051,8 +23563,11 @@ static inline void *unmap_extra_space( void *ptr, size_t total_size, size_t want
         total_size -= extra;
     }
     if (total_size > wanted_size)
+    {   /* ml-erE028: the munmap was outside the if (missing braces): with nothing to trim
+         * it ran as munmap(ptr + wanted, 0), and total < wanted would have wrapped the size */
         ios_pool_va_warn( "munmap", (char *)ptr + wanted_size, total_size - wanted_size );
         munmap( (char *)ptr + wanted_size, total_size - wanted_size );
+    }
     return ptr;
 }
 
@@ -25293,9 +25808,25 @@ static void ios_donor_give( uint64_t off, size_t len )
         }
         else
         {
-            static int said;
-            if (said++ < 4) dprintf( 2, "[swap] ml2021 donor pool: no window for zeroing %zu bytes at pool offset %llu; the range is reused unzeroed\n",
-                                     len, (unsigned long long)off );
+            /* ml-erE027: a range that could not be zeroed went back on the free list and the next
+             * take handed it out with the old tenant's bytes (Windows hands out committed memory
+             * as zeros). Now it is left out of the free list and counted as lost, like a range that
+             * finds the free list full. env.MADEIRA_DONOR_UNZEROED_DROP = 0 reuses it as before. */
+            static int said, drop = -1;
+            if (drop < 0)
+            {
+                const char *e = getenv( "MADEIRA_DONOR_UNZEROED_DROP" );
+                drop = !(e && !strcmp( e, "0" ));
+            }
+            if (said++ < 4) dprintf( 2, "[swap] ml2021 donor pool: no window for zeroing %zu bytes at pool offset %llu; %s\n",
+                                     len, (unsigned long long)off,
+                                     drop ? "ml-erE027 the range is not reused (counted as lost)" : "the range is reused unzeroed" );
+            if (drop)
+            {
+                ios_donor_bytes -= len;
+                ios_donor_lost += len;
+                return;
+            }
         }
     }
     ios_donor_bytes -= len;
@@ -27047,6 +27578,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
 
     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
     set_page_vprot( view->base, view->size, 0 );
+    ios_jit_anon_alias_release( view->base, ROUND_SIZE( 0, view->size, host_page_mask ) );
     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
     return STATUS_SUCCESS;
 }
@@ -27067,6 +27599,8 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
     if (size == view->size)
     {
         assert( base == view->base );
+        ios_jit_anon_alias_release( ROUND_ADDR( view->base, host_page_mask ),
+                                    ROUND_SIZE( view->base, view->size, host_page_mask ) );
         delete_view( view );
         return STATUS_SUCCESS;
     }
@@ -27095,6 +27629,8 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
     {
         set_page_vprot( base, size, 0 );
         if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( base, size );
+        if (host_base < host_end)
+            ios_jit_anon_alias_release( host_base, ROUND_SIZE( 0, host_end, host_page_mask ) - (UINT_PTR)host_base );
         if (host_base < host_end) unmap_area( host_base, host_end - host_base );
     }
     return status;
@@ -27507,7 +28043,11 @@ static void ios_clamp_user_space_limit( const char *when )
 {
     static int disabled = -1;
 
-    if (disabled < 0) disabled = getenv( "MADEIRA_WIDE_USER_VA" ) ? 1 : 0;
+    if (disabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_WIDE_USER_VA" );
+        disabled = (e && !strcmp( e, "1" )) ? 1 : 0;   /* ml-er9: only "1" (was: set to anything, "0" too) */
+    }
     if (disabled) return;
     if (!host_addr_space_limit || user_space_limit <= host_addr_space_limit) return;
 
@@ -27628,7 +28168,12 @@ static void *get_host_addr_space_limit(void)
 
             dprintf( 2, "[va-limit] ml749 walk=%p kernel_max=%p -> %s\n",
                      walked, kern, kern > walked ? "USING KERNEL (walk underestimated)" : "keeping walk" );
-            if (kern > walked && (uintptr_t)kern >= 0x100000000ULL) return kern;
+            /* Playport (ShaoYuYo fork, madeira-unix 0111): the kernel bound is authoritative in
+             * both directions; a walk that overshoots the task's ceiling costs hundreds of thousands
+             * of failed Mach mappings per stack allocation. env.MADEIRA_PP_OFF = va-ceiling keeps the
+             * old raise-only rule. */
+            if (PP_FIX_ON("va-ceiling") ? (uintptr_t)kern >= 0x100000000ULL
+                                        : (kern > walked && (uintptr_t)kern >= 0x100000000ULL)) return kern;
         }
         else dprintf( 2, "[va-limit] ml749 walk=%p kernel_max=UNAVAILABLE -> keeping walk\n", walked );
 
@@ -28015,8 +28560,26 @@ static SIZE_T ios_oversize_min( void )
         long long gb = madeira_cfg_int( "oversize-reserve-min-gb", 64 );
         if (gb < 33 || gb > 64) gb = 64;
         min = (SIZE_T)gb << 30;
+        /* ml1298c (arabdogwater/Madeira 5c4fdc449, GPL-3.0, ported with credit): oversize-reserve-min-mb lowers it
+         * below 33 GB, down to 1024 MB, so a game's 4 GB pools that fail to reserve are served in part too. The
+         * pools take the oversize-pool-real-mb path in ios_oversize_reserve. 0 (default) keeps min-gb alone. */
+        long long mb = madeira_cfg_int( "oversize-reserve-min-mb", 0 );
+        if (mb > 0)
+        {
+            if (mb < 1024) mb = 1024;
+            if (mb > 65536) mb = 65536;
+            min = (SIZE_T)mb << 20;
+        }
     }
     return min;
+}
+
+/* ml1298c: the real part of a reserve under 64 GB served in part (MB). Default 1024. */
+static long long ios_oversize_pool_real_mb( void )
+{
+    static long long mb = -1;
+    if (mb < 0) mb = madeira_cfg_int( "oversize-pool-real-mb", 1024 );
+    return mb;
 }
 
 static long long ios_oversize_real_mb( void )
@@ -28755,7 +29318,17 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (sec[si].Characteristics & IMAGE_SCN_MEM_WRITE) prot |= PROT_WRITE;
         ERR("iOS: eager JIT-copy section %.8s (addr=%p size=0x%lx)\n",
             sec[si].Name, sec_addr, (unsigned long)sec_size);
-        mprotect_exec(sec_addr, sec_size, prot);
+        if (mprotect_exec(sec_addr, sec_size, prot) && errno == ENOMEM && PP_FIX_ON( "jit-exhaust" ))
+        {
+            /* Playport: the JIT pool is exhausted. Fail the mapping so the
+             * loader reports a failed DLL load (a failed process start, when it
+             * is a static import) instead of leaving the image read-only, which
+             * the process executes later and faults in, wedging the launch. */
+            dprintf( 2, "[jit-pool] image map FAILED (pool exhausted): %.8s of view %p -> STATUS_NO_MEMORY\n",
+                     sec[si].Name, ptr );
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
     }
     /* iOS: data sections were mapped MAP_PRIVATE + PROT_READ|PROT_WRITE
      * (see map_file_into_view) so they're already mprotect-able. No
@@ -31327,7 +31900,8 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
         buf[0] = 0;
         for (k = 0; k < nhits && len < (int)sizeof(buf) - 32; k++)
             len += snprintf( buf + len, sizeof(buf) - len, " %04x=%p", (unsigned)hits[k].tid, (void *)hits[k].old );
-        ERR( "[tls-probe] clear index=%u (%s) by tid=%04x: %d thread(s) of this process, %d held a value:%s rev=ml-tls-probe\n",
+        /* ml-er10: dprintf, as [kusd-fill]: ERR (err:virtual) is hidden by MADEIRA_QUIET, which player builds set */
+        dprintf( 2, "[tls-probe] clear index=%u (%s) by tid=%04x: %d thread(s) of this process, %d held a value:%s rev=ml-tls-probe\n",
              (unsigned)orig_index, orig_index < TLS_MINIMUM_AVAILABLE ? "slot" : "expansion",
              (unsigned)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), nthreads, nhits, buf );
     }
@@ -32104,6 +32678,17 @@ int ios_page_expected_prot( const void *addr )
 int ios_page_has_smc_sibling( const void *addr )
 {
     return (get_host_page_vprot( addr ) & VPROT_SMC_TRAP) != 0;
+}
+
+/* madeira ml-erE251: the same peek for the whole host page that holds addr: the union of its
+ * 4 KB vprot bytes (get_host_page_vprot), which is what mprotect_range applies to a 16 KB host
+ * page. bus_handler's [wr-strip] / [bus-reheal] repairs mprotect a whole host page, so they ask
+ * for this. Lock-free, like ios_page_expected_prot. Returns -1 if no page of it is committed. */
+int ios_host_page_expected_prot( const void *addr )
+{
+    BYTE vprot = get_host_page_vprot( addr );
+    if (!(vprot & VPROT_COMMITTED)) return -1;
+    return get_unix_prot( vprot );
 }
 
 /***********************************************************************
@@ -34119,6 +34704,22 @@ static int      ios_lowalloc_count;
 static uint64_t ios_lowalloc_bump = IOS_LOWALLOC_BASE;
 static pthread_mutex_t ios_lowalloc_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* ml-er3: the slot for a new entry (caller holds ios_lowalloc_lock): the first
+ * retired one, else the next one, else -1. Retiring only clears `active`, so
+ * before this the table was spent after IOS_LOWALLOC_MAX registrations in a
+ * session. MADEIRA_SLOT_REUSE=0: always the next one, as before. The arena's
+ * bump pointer still only grows (the arena is opt-in, MADEIRA_LOW_ALLOC=1). */
+static int ios_lowalloc_take_slot(void)
+{
+    extern int ios_slot_reuse_on(void);
+    int i;
+    if (ios_slot_reuse_on())
+        for (i = 0; i < ios_lowalloc_count; i++)
+            if (!ios_lowalloc[i].active) return i;
+    if (ios_lowalloc_count < IOS_LOWALLOC_MAX) return ios_lowalloc_count++;
+    return -1;
+}
+
 /* ml968: the experiment is now OPT-IN and OFF by default.
  *
  * rdr33 returned its verdict and it is negative. With the scope fix in place
@@ -34167,10 +34768,9 @@ static uint64_t ios_lowalloc_reserve( uint64_t real_base, uint64_t size, void *p
     int i;
 
     pthread_mutex_lock( &ios_lowalloc_lock );
-    if (ios_lowalloc_count < IOS_LOWALLOC_MAX &&
-        ios_lowalloc_bump + rounded <= IOS_LOWALLOC_LIMIT)
+    if (ios_lowalloc_bump + rounded <= IOS_LOWALLOC_LIMIT &&
+        (i = ios_lowalloc_take_slot()) >= 0)   /* ml-er3 */
     {
-        i = ios_lowalloc_count++;
         low = ios_lowalloc_bump;
         ios_lowalloc_bump += rounded;
         ios_lowalloc[i].guest_low = low;
@@ -34255,9 +34855,9 @@ static uint64_t ios_lowalias_register( uint64_t real_base, uint64_t size, void *
     if (low + rounded > 0x100000000ull) return 0;      /* alias would cross the floor */
 
     pthread_mutex_lock( &ios_lowalloc_lock );
-    if (ios_lowalloc_count < IOS_LOWALLOC_MAX && !ios_lowalias_would_collide( low, rounded ))
+    if (!ios_lowalias_would_collide( low, rounded ) &&
+        (i = ios_lowalloc_take_slot()) >= 0)   /* ml-er3 */
     {
-        i = ios_lowalloc_count++;
         ios_lowalloc[i].guest_low = low;
         ios_lowalloc[i].size      = rounded;
         ios_lowalloc[i].real_base = real_base;
@@ -34670,7 +35270,7 @@ static int ios_sc_grant_release( void *base, SIZE_T *size, int *rehold, void **r
         /* sc2-pa16: an Oilpan slot lent to an older Chromium's 16 GB pool is
          * reported at its own base and released like the other slots, below. */
         if (ios_sc_grants[i].kind == IOS_SC2_OILPAN && ios_sc_grants[i].report == b
-            && ios_sc_grants[i].report != ios_sc_grants[i].view
+            && ios_sc_grants[i].report == IOS_SC2_E_BASE && ios_sc_grants[i].view != IOS_SC2_E_BASE
             && ios_sc_grants[i].peb == peb && !ios_sc_grants[i].dead)
         {
             oil_view = ios_sc_grants[i].view;
@@ -34757,8 +35357,11 @@ static int ios_sc2_classify16( uint64_t size, uint64_t hint, unsigned held )
     if (held & (1u << IOS_SC2_E)) return IOS_SC2_E;
     if (held & (1u << IOS_SC2_J2)) return IOS_SC2_J2;
     if (held & (1u << IOS_SC2_L)) return IOS_SC2_L;
-    /* not for the guard form: its report (slot - 64 KB) would meet ios_sc_grant_release's Oilpan special case */
-    if (aligned && (held & (1u << IOS_SC2_OILPAN))) return IOS_SC2_OILPAN;
+    /* sc2-pa16-4 (BG3 0.2.100 log): the 4th pool (libcef's second) is a guard-form ask too ("[jumbo#5] size=0x400010000
+     * hint=0x9afffff0000 -> no slot left", held 0x30 = J2L + Oilpan). J2L's base (0x7600000000) is only 8 GB aligned, so it
+     * cannot take a 16 GB pool; Oilpan's (0x7c00000000) is 16 GB aligned, so the guard form takes Oilpan like the aligned
+     * form. ios_sc_grant_release's Oilpan special case now applies only to the 32 GB-era grants (report == IOS_SC2_E_BASE). */
+    if (held & (1u << IOS_SC2_OILPAN)) return IOS_SC2_OILPAN;
     return IOS_SC2_NONE;
 }
 
@@ -35110,6 +35713,51 @@ static struct { uintptr_t base; SIZE_T real, size; } ios_oversize[IOS_OVERSIZE_S
 static unsigned ios_oversize_n;
 static pthread_mutex_t ios_oversize_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* ml1298b: where the real part goes. By default it takes the lowest hole that
+ * fits, and the unmapped rest of the reserve then covers whatever else the map
+ * holds above it -- Wine's DLLs, thread stacks, the emulator's arena, other
+ * pools. A program that commits deep into its reserve (Cyberpunk 2077 2.5 asked
+ * for 64 GB and committed past a 2 GB and a 6 GB real part, 2026-11-05) then
+ * either fails on a foreign image or, where the address is free inside
+ * someone else's reservation, commits into it. Against the top of the map the
+ * rest of the reserve lies past the task ceiling, where nothing can be mapped:
+ * every commit past the real part fails, and only the owner's commits are
+ * logged by ios_oversize_commit_failed. */
+static int ios_oversize_top( void )
+{
+    static int top = -1;
+    if (top < 0)
+        top = madeira_cfg_bool( "oversize-reserve-top", 0 );   /* ml1298b: put the real part against the top of the address space, so the unmapped rest lies past the task ceiling */
+    return top;
+}
+
+/* ml1298b: the real part as high as it fits, in 16 MB steps down from the map's
+ * end. The map ends at 0x8000000000 here (ml990); the last few MB below it are
+ * usually taken, so the first candidates fail and cost one view lookup each. */
+static NTSTATUS ios_oversize_place_top( void **base, SIZE_T *sz, ULONG type, ULONG protect )
+{
+    const ULONG_PTR ceiling = 0x8000000000ULL, step = 0x1000000;
+    ULONG_PTR cand;
+    unsigned tries;
+
+    if (*sz >= ceiling - 0x7000000000ULL) return STATUS_NO_MEMORY;
+    for (cand = (ceiling - *sz) & ~(ULONG_PTR)0xffff, tries = 0;
+         cand >= 0x7000000000ULL && tries < 2048; cand -= step, tries++)
+    {
+        void *b = (void *)cand;
+        SIZE_T s = *sz;
+        if (!allocate_virtual_memory( &b, &s, type & ~MEM_TOP_DOWN, protect, 0, 0, 0, 0 ))
+        {
+            dprintf( 2, "[oversize] ml1298b real part at the top: %p+%llu MB, %llu MB below the map's end "
+                     "(%u candidate(s))\n", b, (unsigned long long)(s >> 20),
+                     (unsigned long long)((ceiling - ((ULONG_PTR)b + s)) >> 20), tries + 1 );
+            *base = b; *sz = s;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_NO_MEMORY;
+}
+
 static NTSTATUS ios_oversize_reserve( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect )
 {
     long long cap_mb = ios_oversize_real_mb();
@@ -35127,6 +35775,15 @@ static NTSTATUS ios_oversize_reserve( void **ret, SIZE_T *size_ptr, ULONG type, 
     }
     real = (SIZE_T)cap_mb << 20;
     floor = min( real, (SIZE_T)1 << 30 );
+    if (want < IOS_OVERSIZE_MIN)   /* ml1298c: a pool (oversize-reserve-min-mb below 64 GB) */
+    {
+        long long pm = ios_oversize_pool_real_mb();
+        if (pm <= 0) return STATUS_NO_MEMORY;
+        real = min( real, (SIZE_T)pm << 20 );
+        if (real > want / 2) real = (want / 2) & ~(SIZE_T)(IOS_OVERSIZE_ALIGN - 1);
+        floor = min( real, (SIZE_T)256 << 20 );
+        if (!real) return STATUS_NO_MEMORY;
+    }
     if (ios_fft_arena_size > floor) floor = ios_fft_arena_size;   /* ml1299: the patched arena must be real */
     for (; real >= floor; real >>= 1)
     {
@@ -35134,7 +35791,11 @@ static NTSTATUS ios_oversize_reserve( void **ret, SIZE_T *size_ptr, ULONG type, 
         SIZE_T sz = real, full = ROUND_SIZE( 0, want, page_mask );
         unsigned slot;
 
-        if (allocate_virtual_memory( &base, &sz, type, protect, 0, 0, IOS_OVERSIZE_ALIGN, 0 )) continue;
+        if (ios_oversize_top() && !ios_fft_arena_size && want >= IOS_OVERSIZE_MIN)   /* ml1298c: pools take a normal hole */
+        {
+            if (ios_oversize_place_top( &base, &sz, type, protect )) continue;
+        }
+        else if (allocate_virtual_memory( &base, &sz, type, protect, 0, 0, IOS_OVERSIZE_ALIGN, 0 )) continue;
         pthread_mutex_lock( &ios_oversize_lock );
         slot = ios_oversize_n++ % IOS_OVERSIZE_SLOTS;
         ios_oversize[slot].base = (uintptr_t)base;
@@ -35157,15 +35818,21 @@ static NTSTATUS ios_oversize_reserve( void **ret, SIZE_T *size_ptr, ULONG type, 
 /* ml1298: a failed commit past the real part of an oversized reserve. */
 static void ios_oversize_commit_failed( const void *addr, SIZE_T size, NTSTATUS status )
 {
+    /* ml1298b: the first 8, then each new depth at least 64 MB past the deepest so
+     * far (up to 64 lines): with the real part at the top these are only the
+     * owner's commits, and the deepest one is the real part it needs. */
     static unsigned logged;
+    static uintptr_t deepest;
     uintptr_t a = (uintptr_t)addr;
     unsigned i;
 
-    if (!ios_oversize_n || logged >= 16) return;
+    if (!ios_oversize_n || logged >= 64) return;
     for (i = 0; i < IOS_OVERSIZE_SLOTS; i++)
     {
         uintptr_t b = ios_oversize[i].base;
         if (!b || a < b + ios_oversize[i].real || a >= b + ios_oversize[i].size) continue;
+        if (logged >= 8 && a - b < deepest + (64u << 20)) return;
+        if (a - b > deepest) deepest = a - b;
         logged++;
         dprintf( 2, "[oversize] ml1298 commit %p+0x%llx failed (0x%x): %llu MB into the reserve at 0x%llx, "
                  "past its real %llu MB\n", addr, (unsigned long long)size, (unsigned)status,
@@ -39155,6 +39822,17 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                 if (idx != sync_pick) continue;
                 if (rgn_start >= pe_start && rgn_end <= pe_end)
                 {
+                    /* ml-erE034: one read of the entry; checked again before each write stage */
+                    void *snap_jit = ios_jit_mappings[idx].jit_base;
+                    size_t snap_text_off = ios_jit_mappings[idx].text_offset;
+                    size_t snap_text_sz = ios_jit_mappings[idx].text_size;
+                    unsigned int snap_reloc_rva = ios_jit_mappings[idx].reloc_rva;
+                    unsigned int snap_reloc_size = ios_jit_mappings[idx].reloc_size;
+                    intptr_t snap_reloc_delta = ios_jit_mappings[idx].reloc_delta;
+                    uint64_t snap_img_base = ios_jit_mappings[idx].pe_image_base;
+                    if (!ios_iat_sync_slot_same( idx, pe_start, snap_jit, pe_end - pe_start, "before the sync",
+                                                 base, size ))
+                        break;
                     /* iOS-Madeira ml632 A/B: DO NOT IAT-SYNC MEMORY OWNED BY AN ANON JIT ALIAS.
                      *
                      * Containment against the PE image is not sufficient ownership: the
@@ -39180,7 +39858,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                      * IMPORTANT: skip any overlap with .text (code) section to avoid
                      * overwriting JIT-relocated code with the original unix mapping copy. */
                     size_t off = rgn_start - pe_start;
-                    uintptr_t pool_offset = (uintptr_t)ios_jit_mappings[idx].jit_base
+                    uintptr_t pool_offset = (uintptr_t)snap_jit   /* ml-erE034 */
                                           - (uintptr_t)ios_jit_rx_base_global;
                     char *jit_rw_dest = (char *)ios_jit_rw_base_global + pool_offset + off;
                     /* MADEIRA_NTDLL_DATA_SYNC_RANGE: off, never reached. */
@@ -39226,15 +39904,15 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                         const char *e = getenv( "MADEIRA_IAT_SYNC_KEEP" );   /* ml1199: 0 = the iat-sync translates unchanged file words too (old rule) */
                         ios_sync_keep_on = !(e && e[0] == '0');
                     }
-                    if (ios_sync_keep_on && ios_jit_mappings[idx].reloc_rva && ios_jit_mappings[idx].reloc_size &&
+                    if (ios_sync_keep_on && snap_reloc_rva && snap_reloc_size &&   /* ml-erE034 */
                         !(off & 7) && size / 8 <= sizeof(ios_sync_keep) * 8)
                     {
                         const uint64_t *src = (const uint64_t *)base, *dst = (const uint64_t *)jit_rw_dest;
                         const char *rel = (const char *)ios_jit_rw_base_global + pool_offset
-                                          + ios_jit_mappings[idx].reloc_rva;
+                                          + snap_reloc_rva;
                         pthread_mutex_lock( &ios_sync_keep_lock );
                         keep_locked = 1;
-                        const char *rel_end = rel + ios_jit_mappings[idx].reloc_size;
+                        const char *rel_end = rel + snap_reloc_size;
                         size_t nw = size / 8, k;
 
                         memset( ios_sync_keep, 0, (nw + 7) / 8 );
@@ -39286,8 +39964,8 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                     }
 
                     /* Determine .text section bounds within THIS region */
-                    size_t text_off = ios_jit_mappings[idx].text_offset;
-                    size_t text_sz  = ios_jit_mappings[idx].text_size;
+                    size_t text_off = snap_text_off;   /* ml-erE034 */
+                    size_t text_sz  = snap_text_sz;
 
                     /* Absolute range of .text within the PE image address space */
                     uintptr_t text_abs_start = pe_start + text_off;
@@ -39321,18 +39999,23 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                      * The memcpy overwrote DIR64-relocated values with fresh
                      * unrelocated data from the unix mapping. Walk the PE reloc
                      * table and re-apply entries that fall within this region. */
-                    if (ios_jit_mappings[idx].reloc_rva && ios_jit_mappings[idx].reloc_size
-                        && ios_jit_mappings[idx].reloc_delta)
+                    if (!ios_iat_sync_slot_same( idx, pe_start, snap_jit, pe_end - pe_start,
+                                                 "before the DIR64 re-apply", base, size ))   /* ml-erE034 */
                     {
-                        uintptr_t pe_start_addr = (uintptr_t)ios_jit_mappings[idx].pe_base;
-                        uintptr_t pool_base = (uintptr_t)ios_jit_mappings[idx].jit_base
+                        if (keep_locked) pthread_mutex_unlock( &ios_sync_keep_lock );
+                        break;
+                    }
+                    if (snap_reloc_rva && snap_reloc_size && snap_reloc_delta)   /* ml-erE034: snapshot */
+                    {
+                        uintptr_t pe_start_addr = pe_start;
+                        uintptr_t pool_base = (uintptr_t)snap_jit
                                              - (uintptr_t)ios_jit_rx_base_global;
                         char *rw_image = (char *)ios_jit_rw_base_global + pool_base;
-                        unsigned int r_rva = ios_jit_mappings[idx].reloc_rva;
-                        unsigned int r_sz  = ios_jit_mappings[idx].reloc_size;
-                        uint64_t img_base  = ios_jit_mappings[idx].pe_image_base;
-                        intptr_t r_delta   = ios_jit_mappings[idx].reloc_delta;
-                        size_t img_size    = ios_jit_mappings[idx].size;
+                        unsigned int r_rva = snap_reloc_rva;
+                        unsigned int r_sz  = snap_reloc_size;
+                        uint64_t img_base  = snap_img_base;
+                        intptr_t r_delta   = snap_reloc_delta;
+                        size_t img_size    = pe_end - pe_start;
                         /* Region bounds as offsets within the PE image */
                         size_t rgn_off_start = off;
                         size_t rgn_off_end   = off + size;
@@ -39387,6 +40070,12 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                      * since IAT sync copies relocated data from the PE-side view
                      * which has unix_base-relative pointers. These must become
                      * jit_base-relative to match the DIR64-fixuped JIT copy. */
+                    if (!ios_iat_sync_slot_same( idx, pe_start, snap_jit, pe_end - pe_start,
+                                                 "before the pointer translation", base, size ))   /* ml-erE034 */
+                    {
+                        if (keep_locked) pthread_mutex_unlock( &ios_sync_keep_lock );
+                        break;
+                    }
                     {
                         /* OWNER-AWARE (2026-07-07): ntdll's image VA range
                          * matches the session copy AND every same-arch child
@@ -41107,7 +41796,11 @@ void ios_retire_own_fixed_base_image( void *dying_peb )
     unsigned gen;
     unsigned int status;
 
-    if (disabled < 0) disabled = getenv( "MADEIRA_NO_IMAGE_RETIRE" ) ? 1 : 0;
+    if (disabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_NO_IMAGE_RETIRE" );
+        disabled = (e && !strcmp( e, "1" )) ? 1 : 0;   /* ml-er9: only "1" (was: set to anything, "0" too) */
+    }
     if (disabled || !dying_peb) return;
 
     pthread_mutex_lock( &ios_exewin_lock );

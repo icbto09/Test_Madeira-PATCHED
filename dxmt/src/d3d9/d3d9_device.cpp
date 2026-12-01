@@ -64,6 +64,23 @@
 
 namespace dxmt {
 
+// ml-erE054: MADEIRA_D9_SUBRECT_LAST_ROW, read once. "1" or unset = the cube
+// and volume sub-rect uploads pass their real row length, as the 2D paths do;
+// "0" = the old full-pitch read of the last row. The volume LockBox unlock
+// (d3d9_volume_texture.cpp) reads the same key.
+uint32_t
+d9SubRectRowBytes(uint32_t row_bytes) {
+  static const bool on = [] {
+    const std::string v = env::getEnvVar("MADEIRA_D9_SUBRECT_LAST_ROW");
+    if (v == "0")
+      return false;
+    if (v == "1")
+      return true;
+    return true; // default: new behaviour
+  }();
+  return on ? row_bytes : 0u;
+}
+
 // Size parity between MTLD3D9Device's calling-thread shadow and the
 // encode-thread D9EncodingState. The state struct lives in its own
 // header to keep the include surface small; these asserts catch any
@@ -1843,9 +1860,10 @@ MTLD3D9Device::GetAvailableTextureMem() {
   D3D9_CENSUS(D3D9_CENSUS_MTLD3D9Device_GetAvailableTextureMem);
   D9DeviceLock lock = LockDevice();
   // Returning the strictly-truthful UMA answer (0) drives era-typical engines
-  // into recreate-every-frame fallbacks. Mirror dxgi/d3d11: half of
-  // recommendedMaxWorkingSetSize (available_texture_mem_bytes halves on unified
-  // memory), clamped below 4 GB so the result fits UINT and the running
+  // into recreate-every-frame fallbacks. Mirror dxgi/d3d11: all of
+  // recommendedMaxWorkingSetSize (ml-er7: dxgi_adapter.cpp reports it whole
+  // since ml1042; MADEIRA_D9_TEXMEM_FULL=0 brings back the old halving on
+  // unified memory), clamped below 4 GB so the result fits UINT and the running
   // allocation counter stays visible instead of saturating a multi-GB budget.
   //
   // The configurable ceiling caps the advertised budget: era engines size their
@@ -1875,8 +1893,20 @@ MTLD3D9Device::GetAvailableTextureMem() {
   // tests assert a near-constant report across twenty render-target creates;
   // DXVK's ChangeReportedMemory early-outs on IsExtended the same way).
   const int64_t used = m_isEx ? 0 : reportedTextureMemory();
+  // ml-er7: MADEIRA_D9_TEXMEM_FULL, read once. "0" = old behaviour (halve on
+  // unified memory, no floor); "1", unset or any other value = the whole budget
+  // with a 64 MB floor (the default).
+  static const bool halve_unified = [] {
+    const std::string v = env::getEnvVar("MADEIRA_D9_TEXMEM_FULL");
+    if (v == "0")
+      return true;
+    if (v == "1")
+      return false;
+    return false; // default: full
+  }();
   return available_texture_mem_bytes(
-      m_metalDevice.recommendedMaxWorkingSetSize(), m_metalDevice.hasUnifiedMemory(), cap_bytes, used
+      m_metalDevice.recommendedMaxWorkingSetSize(), m_metalDevice.hasUnifiedMemory(), cap_bytes, used,
+      halve_unified
   );
 }
 HRESULT STDMETHODCALLTYPE
@@ -4631,8 +4661,11 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *pSourceTexture, IDirect3DBas
       // slice=0 for 3D textures; depth lives in the Origin/Size triplet,
       // not in the array dimension. slice_pitch threads the source's
       // per-depth-slice stride so every slice is staged, not just the first.
+      // ml-erE054: the box owns only its own row length after the last row of
+      // its last slice (see stageTextureUpload), as the 2D path passes.
       stageTextureUpload(
-          dst_tex, dst->dxmtTexture(), dst_level, 0, origin, size, src_ptr, src_pitch, /*compressed=*/false, slice_pitch
+          dst_tex, dst->dxmtTexture(), dst_level, 0, origin, size, src_ptr, src_pitch, /*compressed=*/false, slice_pitch,
+          d9SubRectRowBytes(D3DFormatRowPitch(src->d3dFormat(), size.width))
       );
       if (dst_mirror) {
         // The destination mirror is laid out at the destination's own pitch,
@@ -4823,7 +4856,12 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *pSourceTexture, IDirect3DBas
         // slice=face: cube faces are array slices on a MTLTextureCube;
         // stageTextureUpload's slice parameter routes the blit to the
         // correct face plane.
-        stageTextureUpload(dst_tex, dst->dxmtTexture(), dst_level, face, origin, size, src_ptr, src_pitch, compressed);
+        // ml-erE054: the dirty rect owns only its own row length after its last
+        // row (see stageTextureUpload), as the 2D path passes.
+        stageTextureUpload(
+            dst_tex, dst->dxmtTexture(), dst_level, face, origin, size, src_ptr, src_pitch, compressed,
+            /*src_slice_pitch=*/0, d9SubRectRowBytes(D3DFormatRowPitch(src->d3dFormat(), size.width))
+        );
         // Keep the DYNAMIC destination mirror in lockstep (same sub-rect: src and
         // dst share format and per-level dimensions here).
         if (dst_mirror) {

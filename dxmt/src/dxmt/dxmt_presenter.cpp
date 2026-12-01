@@ -5,9 +5,29 @@
 #include "dxmt_presenter.hpp"
 #include "util_likely.hpp"
 #include "dxmt_mem_census.hpp"
+#include "log/log.hpp"
+#include "util_env.hpp"
 
 
 namespace dxmt {
+
+// ml-erE052: MADEIRA_DXMT_PRESENT_PSO_CHECK, read once. "1" or unset = a present
+// pipeline that failed to build is never bound or drawn with (the frame is
+// cleared to black, its fences still run), and a missing shader function is
+// not linked into a pipeline; "0" = the old unchecked path. Build failures are
+// logged either way.
+static bool
+present_pso_check() {
+  static const bool on = [] {
+    const std::string v = env::getEnvVar("MADEIRA_DXMT_PRESENT_PSO_CHECK");
+    if (v == "0")
+      return false;
+    if (v == "1")
+      return true;
+    return true; // default: new behaviour
+  }();
+  return on;
+}
 
 Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count) :
     device_(device),
@@ -21,7 +41,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
 
-  WMTTextureInfo texture_info;
+  WMTTextureInfo texture_info = {};
   texture_info.type = WMTTextureType2D;
   texture_info.pixel_format = WMTPixelFormatRGBA32Float;
   texture_info.usage = WMTTextureUsageShaderRead;
@@ -174,27 +194,30 @@ Presenter::encodeCommands(
   if (!drawable)
     return drawable;
 
+  double width = layer_props_.drawable_width;
+  double height = layer_props_.drawable_height;
+  const bool matched = backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height;
+  // ml-erE052: a null present PSO (its build failed and was logged in
+  // buildRenderPipelineState) is never bound or drawn with. The pass still
+  // runs, so the fences retire, and it clears the drawable to black instead of
+  // presenting undefined contents.
+  const bool draw = (matched ? (bool)present_blit_ : (bool)present_scale_) || !present_pso_check();
+
   WMTRenderPassInfo info;
   WMT::InitializeRenderPassInfo(info);
-  info.colors[0].load_action = WMTLoadActionDontCare;
+  info.colors[0].load_action = draw ? WMTLoadActionDontCare : WMTLoadActionClear;
   info.colors[0].store_action = WMTStoreActionStore;
   info.colors[0].texture = drawable.texture();
   auto encoder = cmdbuf.renderCommandEncoder(info);
   wait_fences(encoder);
-  encoder.setFragmentTexture(backbuffer, 0);
-  encoder.setFragmentTexture(gamma_lut_texture_, 1);
-
-  double width = layer_props_.drawable_width;
-  double height = layer_props_.drawable_height;
-
-  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
-    encoder.setRenderPipelineState(present_blit_);
-  } else {
-    encoder.setRenderPipelineState(present_scale_);
+  if (draw) {
+    encoder.setFragmentTexture(backbuffer, 0);
+    encoder.setFragmentTexture(gamma_lut_texture_, 1);
+    encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
+    encoder.setRenderPipelineState(matched ? present_blit_ : present_scale_);
+    encoder.setViewport({0, 0, width, height, 0, 1});
+    encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
   }
-  encoder.setViewport({0, 0, width, height, 0, 1});
-  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
   update_fences(encoder);
   encoder.endEncoding();
 
@@ -228,22 +251,48 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_
   constants[5].type  = WMTDataTypeBool;
   constants[5].index = kPresentFCIndex_GammaEnabled;
 
+  // ml-erE052: each call below overwrites `error`, so it is read right after
+  // the call. One line per failure per rebuild (rebuilds happen only on a
+  // format / colorspace / HDR / gamma / sample-count change).
   WMT::Reference<WMT::Error> error;
   auto vs_present_quad = library.newFunction("vs_present_quad");
+  if (!vs_present_quad)
+    ERR("Presenter: vs_present_quad not found in the internal library");
   auto fs_present_quad = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
+  if (!fs_present_quad)
+    ERR("Presenter: fs_present_quad (blit) failed: ", error ? error.description().getUTF8String() : "unknown error");
 
   constants[0].data.set(&false_data);
   auto fs_present_quad_scaled =
       library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
+  if (!fs_present_quad_scaled)
+    ERR("Presenter: fs_present_quad (scale) failed: ", error ? error.description().getUTF8String() : "unknown error");
+  const bool check = present_pso_check();
   {
     WMTRenderPipelineInfo present_pipeline;
     WMT::InitializeRenderPipelineInfo(present_pipeline);
     present_pipeline.colors[0].pixel_format = layer_props_.pixel_format;
     present_pipeline.vertex_function = vs_present_quad;
     present_pipeline.fragment_function = fs_present_quad;
-    present_blit_ = device_.newRenderPipelineState(present_pipeline, error);
+    // ml-erE052: with the check on, a missing function leaves the PSO null
+    // (never drawn with) instead of linking a pipeline without that stage.
+    const bool blit_fns = vs_present_quad && fs_present_quad;
+    if (check && !blit_fns)
+      present_blit_ = WMT::Reference<WMT::RenderPipelineState>();
+    else
+      present_blit_ = device_.newRenderPipelineState(present_pipeline, error);
+    if (!present_blit_ && blit_fns)
+      ERR("Presenter: present blit PSO (pixel format ", layer_props_.pixel_format, ") failed: ",
+          error ? error.description().getUTF8String() : "unknown error");
     present_pipeline.fragment_function = fs_present_quad_scaled;
-    present_scale_ = device_.newRenderPipelineState(present_pipeline, error);
+    const bool scale_fns = vs_present_quad && fs_present_quad_scaled;
+    if (check && !scale_fns)
+      present_scale_ = WMT::Reference<WMT::RenderPipelineState>();
+    else
+      present_scale_ = device_.newRenderPipelineState(present_pipeline, error);
+    if (!present_scale_ && scale_fns)
+      ERR("Presenter: present scale PSO (pixel format ", layer_props_.pixel_format, ") failed: ",
+          error ? error.description().getUTF8String() : "unknown error");
   }
 }
 

@@ -763,6 +763,7 @@ int madeira_live_user_processes( char *buf, int len )
  *    of itself with --type= in one session, bnettest16 log 41384ecd);
  *  - its image is not under C:\windows\ (cmd.exe, start.exe, conhost.exe and the other
  *    system programs Wine and launchers start again and again);
+ *  - its file name does not start with "busybox" (ml-erE037: a busybox shell script);
  *  - at least IOS_RESPAWN_FAST copies of that image already ENDED inside the last
  *    IOS_RESPAWN_WINDOW seconds, each after living less than IOS_RESPAWN_SHORT seconds
  *    (the ended ring, ios_child_slot_note_exit). Long-lived helpers never count.
@@ -815,6 +816,33 @@ static int ios_respawn_same_path( const char *a, const char *b )
     }
 }
 
+/* ml-erE037: a busybox multi-call program (busybox64.exe, busybox.exe ...). busybox-w32 cannot fork, so a shell
+ * script it runs starts every command as a new short-lived copy of the same exe; tModLoader's start script
+ * (LaunchUtils\busybox64.exe) looked exactly like a crash loop and was stopped ("tModLoader kept restarting
+ * itself (busybox64.exe)"). env.MADEIRA_RESPAWN_BUSYBOX = 0: such copies count again (old behaviour). */
+static int ios_respawn_is_busybox( const char *p )
+{
+    static int skip = -1;
+    static const char want[] = "busybox";
+    const char *base = p, *e;
+    unsigned k;
+
+    if (skip < 0)
+    {
+        e = getenv( "MADEIRA_RESPAWN_BUSYBOX" );
+        skip = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+    }
+    if (!skip) return 0;
+    for (; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    for (k = 0; k < sizeof(want) - 1; k++)
+    {
+        char c = base[k];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        if (c != want[k]) return 0;
+    }
+    return 1;
+}
+
 static int ios_respawn_has_type_arg( const UNICODE_STRING *cmdline )
 {
     static const char want[] = "--type=";
@@ -843,6 +871,7 @@ static int ios_respawn_guard_stop( const UNICODE_STRING *image, const UNICODE_ST
     ios_child_path_text( own, &self->ImagePathName );
     if (!ios_respawn_same_path( path, own )) return 0;
     if (ios_respawn_is_system( path )) return 0;
+    if (ios_respawn_is_busybox( path )) return 0;   /* ml-erE037 */
     if (ios_respawn_has_type_arg( cmdline )) return 0;
     now = ios_child_now();
     pthread_mutex_lock( &ios_child_lock );
@@ -940,6 +969,19 @@ _Thread_local WORD ios_child_main_machine;
  * nothing happening; the thread entry below names the stage in one ERR. */
 _Thread_local const char *ios_child_boot_stage = "not started";
 
+/* ml-erE041: env.MADEIRA_CHILD_FAIL_EXIT, read once. "0": a child whose boot fails after it
+ * registered with the server keeps its socket open, as before. Unset or anything else: on. */
+static int ios_child_fail_exit_on( void )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_CHILD_FAIL_EXIT" );
+        on = !(e && !strcmp( e, "0" ));
+    }
+    return on;
+}
+
 static void *ios_child_thread_entry( void *arg )
 {
     struct ios_child_args *args = arg;
@@ -992,6 +1034,33 @@ static void *ios_child_thread_entry( void *arg )
                 close( args->socketfd );
                 args->socketfd = -1;
                 break;
+            }
+        }
+        /* ml-erE041: the list above has only the stages before the server knew the
+         * process. A failure after server_init_process_child (unix_init_startup_info,
+         * init_thread_stack, load_wow64_ntdll, load_apiset, load_child_ec_ntdll) left the
+         * socket open, so the parent's NtCreateUserProcess polled its 50 ms loop forever.
+         * Such a child now ends as an exit does (process_exit_wrapper: socket closed, slot,
+         * pool and window released), which longjmps back to the setjmp above.
+         * virtual_alloc_thread_data is also before the server and is missing from the list:
+         * its socket is closed here. env.MADEIRA_CHILD_FAIL_EXIT = 0: the old behaviour. */
+        if (args->socketfd != -1 && ios_child_fail_exit_on())
+        {
+            extern void ios_unix_fatal_exit( int status, const char *why ) __attribute__((noreturn));
+            const char *stage = ios_child_boot_stage ? ios_child_boot_stage : "?";
+
+            if (!strcmp( stage, "virtual_alloc_thread_data" ))
+            {
+                dprintf(STDERR_FILENO, "[child-boot-fail] ml-erE041 boot failed at '%s' before the server "
+                        "knew the process: closing its server socket so waiters see it exit\n", stage);
+                close( args->socketfd );
+                args->socketfd = -1;
+            }
+            else
+            {
+                dprintf(STDERR_FILENO, "[child-boot-fail] ml-erE041 boot failed at '%s' after the server knew "
+                        "the process: ending it as an exit so its parent's CreateProcess returns\n", stage);
+                ios_unix_fatal_exit( (int)0xC0000142 /* STATUS_DLL_INIT_FAILED */, "child boot failed" );
             }
         }
     } else {

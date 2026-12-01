@@ -64,14 +64,15 @@ licence (MIT).
   pipeline data set serializer) into `$MESA_SHADER_CACHE_DIR/kk-metal-archive/*.mtl4a` and later runs
   pass them as lookup archives; `[kk-archive]` lines. Unset or anything but 1: as upstream.
   Touches only `bridge/mtl_compiler.m`.
-- `kosmickrisp-ios-0010-int64-atomic-min-max.patch` (0.2.100, PRAGMATA): Metal has no fetching
+- `kosmickrisp-ios-0034-int64-atomic-min-max.patch` (fork, PRAGMATA; was 0010 on 0.2.100): Metal has no fetching
   64-bit atomics, only non-fetching `atomic_max_explicit`/`atomic_min_explicit` on device
   `atomic_ulong`. Before compiling MSL, `tN = atomic_fetch_max|min_explicit((device atomic_ulong*)...)`
   becomes `tN = 0; atomic_max|min_explicit(...)`; a `[kk-i64atomic]` line counts rewrites and those
   whose old value was read (that value is now 0). `MADEIRA_KK_I64_ATOMIC_REWRITE=0` turns it off.
-  Touches only `bridge/mtl_compiler.m`; applies after 0009.
-- `kosmickrisp-ios-0011-geometry-shaders.patch` (0.2.100, PRAGMATA): backport of upstream Mesa
+  Touches only `bridge/mtl_compiler.m`.
+- `kosmickrisp-ios-0035-geometry-shaders.patch` (fork, PRAGMATA; was 0011 on 0.2.100): backport of upstream Mesa
   MR 44786 (junminlee2004): geometry shaders run as compute through the poly library, adjacency
   topologies, `geometryShader` advertised. 26.3.1 has none, and vkd3d-proton's VS/GS/FS pipelines
-  failed to compile. One diff against 26.3.1 + 0001-0010; only change from upstream is the
-  pre-render loop calling 0008's `kk_compile_compute_pipeline_impl`.
+  failed to compile. One diff against 26.3.1 + 0001-0034; differs from upstream only where
+  Madeira's 0008, 0014 and 0019 changed the same code (see the patch header).
+- 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.

@@ -158,7 +158,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
     assert(texel_size);
     assert(!(allocation->suballocation_size_ & (texel_size - 1)));
     auto total_length = allocation->suballocation_size_ * allocation->suballocation_count_;
-    WMTTextureInfo info;
+    WMTTextureInfo info = {};
     info.type = WMTTextureTypeTextureBuffer;
     info.width = total_length / (uint64_t)texel_size;
     info.height = 1;
@@ -246,7 +246,7 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, const char *site) {
   if (!flags.test(BufferAllocationFlag::CpuInvisible))
     flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
-  WMTBufferInfo info;
+  WMTBufferInfo info = {};
   info.memory.set(0);
   info.length = length_;
   info.options = options;
@@ -270,7 +270,7 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t hea
   if (flags.test(BufferAllocationFlag::GpuManaged)) {
     options |= WMTResourceStorageModeManaged;
   }
-  WMTBufferInfo info;
+  WMTBufferInfo info = {};
   info.memory.set(0);
   info.length = length_;
   info.options = options;

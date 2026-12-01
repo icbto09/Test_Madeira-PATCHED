@@ -147,10 +147,16 @@ enum BCDLaunch {
     static func applyVCRTArm64(_ entry: LibraryEntry?) {
         guard let entry, entry.desktop != true, MadeiraConfig.flag("MADEIRA_VCRT_ARM64_AUTO"), isUnreal(entry) else {
             unsetenv("MADEIRA_VCRT_ARM64_KEY")
+            unsetenv("MADEIRA_VCRT_X64_KEY")
             return
         }
         setenv("MADEIRA_VCRT_ARM64_KEY", "1", 1)
         LogStore.shared.log("[vcrt-arm64] Unreal game: MADEIRA_VCRT_ARM64_KEY=1 (automatic; a line in madeira.cfg or the game's config wins, env.MADEIRA_VCRT_ARM64_AUTO = 0 turns this off)")
+        // (vcrt-x64-key) The x64 marker too (UE4 bootstraps that look for it). Off: env.MADEIRA_VCRT_X64_AUTO = 0.
+        if MadeiraConfig.flag("MADEIRA_VCRT_X64_AUTO") {
+            setenv("MADEIRA_VCRT_X64_KEY", "1", 1)
+            LogStore.shared.log("[vcrt-x64] Unreal game: MADEIRA_VCRT_X64_KEY=1 (automatic; env.MADEIRA_VCRT_X64_AUTO = 0 turns this off)")
+        } else { unsetenv("MADEIRA_VCRT_X64_KEY") }
     }
 
     /// A packaged Unreal Engine game keeps an Engine folder (with Binaries or Extras)

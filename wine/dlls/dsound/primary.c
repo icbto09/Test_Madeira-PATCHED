@@ -368,7 +368,11 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
     period_ms = (period + 9999) / 10000;
     frag_frames = MulDiv(wfx->nSamplesPerSec, period, 10000000);
 
-    aclen_frames = min(acbuf_frames, 3 * frag_frames);
+    /* Playport: six periods ahead, not three. The iOS driver wakes the mixer
+     * from a timer that drifts around its 10 ms period, and RemoteIO takes
+     * the ring in its own slices; with 30 ms queued a slice often found the
+     * ring short, which Half-Life 2 played as a crackle at a steady rate. */
+    aclen_frames = min(acbuf_frames, DSOUND_AHEAD_PERIODS * frag_frames);
 
     TRACE("period %lu ms frag_frames %lu buf_frames %u\n", period_ms, frag_frames, aclen_frames);
 

@@ -63,13 +63,13 @@ for need in ('MADEIRA_POOL_TAIL_FOR_HEAD', 'NOT lowered when the carve goes to t
     assert need in src, need
 
 # --- the two failure sites + the census -------------------------------------------
-anon = src[src.index('size_t offset = ios_pool_alloc_range(alloc_size, jit_pool_size - ios_jit_tail_reserved);'):]
+anon = src[src.index('size_t offset = ios_pool_alloc_range_vm(alloc_size, jit_pool_size - ios_jit_tail_reserved, 0);'):]
 anon = anon[:anon.index('mprotect( base, size, PROT_READ );')]
-assert anon.count('ios_pool_tail_for_head( alloc_size, "anon RWX" )') == 1 and anon.count('ios_pool_alloc_range(alloc_size') == 2
+assert anon.count('ios_pool_tail_for_head( alloc_size, "anon RWX" )') == 1 and anon.count('ios_pool_alloc_range_vm(alloc_size') == 2
 assert anon.index('ios_tail_carve_census_once( "anon RWX", alloc_size )') < anon.index('ios_pool_tail_for_head(') < anon.index('EXHAUSTED (anon RWX)')
-img_at = src.index('ios_pool_recycle_code_range( alloc_size ))\n                    offset = ios_pool_alloc_range_tagged')
+img_at = src.index('ios_pool_recycle_code_range( alloc_size ))\n                    offset = ios_pool_alloc_range_vm')
 img = src[img_at:src.index('EXHAUSTED (image')]
-assert img.count('ios_pool_tail_for_head( alloc_size, "image" )') == 1 and img.count('ios_pool_alloc_range_tagged(alloc_size') == 2
+assert img.count('ios_pool_tail_for_head( alloc_size, "image" )') == 1 and img.count('ios_pool_alloc_range_vm(alloc_size') == 2
 assert img.index('ios_tail_carve_census_once( "image", alloc_size )') < img.index('ios_pool_tail_for_head(')
 assert 'if (offset == (size_t)-1)\n                {\n                    /* pool-tail-for-head' in img
 for need in ('__sync_lock_test_and_set( &done, 1 )', 'live=%u', 'free=%u', 'retired by an exited process', 'largest_free'):

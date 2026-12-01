@@ -379,7 +379,7 @@ public:
 private:
   void prepareAllocationViews(TextureAllocation* allocation);
 
-  WMTTextureInfo info_;
+  WMTTextureInfo info_ = {};
   uint32_t mip_bias_ = 0;          /* ml745, see mipBias() */
   std::atomic<uint32_t> lost_levels_{0}; /* ml1252, see lostLevels() */
   std::atomic<uint32_t> level_gen_[16] = {}; /* ml1256, see levelGen() */

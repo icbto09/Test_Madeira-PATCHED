@@ -55,11 +55,17 @@ with tempfile.TemporaryDirectory(prefix='madeira-ci-llvm-') as tmp:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'archive\n')
     fex_helper = root / 'tools/build/build-fex-ios.sh'
+    # ml-erE282: a real build applies build/fex-patches first; a cache hit skips it.
+    apply = fixture / 'build/fex-patches/apply.sh'
+    apply.parent.mkdir(parents=True)
+    apply.write_text('#!/bin/sh\necho fex-patches >> "$TRACE"\n')
     result = subprocess.run(['bash', str(fex_helper)], env=env, capture_output=True)
     assert result.returncode == 0 and not trace.exists()
     (fex / libraries[-1]).unlink()
     assert subprocess.run(['bash', str(fex_helper)], env=env, capture_output=True).returncode != 0
     assert trace.exists(), 'a missing FEX archive must request a real build'
+    assert trace.read_text().splitlines()[:2] == ['fex-patches', 'unexpected-build'], \
+        'a real FEX build must apply build/fex-patches before cmake'
     trace.unlink()
 
     output = fixture / 'app/Madeira/libdxmt_combined.a'

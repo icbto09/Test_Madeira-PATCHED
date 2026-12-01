@@ -1,9 +1,9 @@
 # Madeira test build notes
 
-This branch (`nightly-0.2.100`) is Madeira Nightly 0.2.100 og (build 178, Nov 24; see
+This branch (`nightly-0.2.181`) is Madeira Nightly 0.2.181 (build 181, Nov 29; see
 `FORK-SOURCE-INFO.txt` for the build, branch and commits) with one outside patch and this fork's
-fixes added, built on GitHub's own macOS runners. It was ported from `main` (Madeira Nightly 0.2.29
-plus the same patches); see "Port to 0.2.100" below for what moved, changed or was dropped. Madeira is GPL-3.0-or-later with the Madeira Converter Exception; see `LICENSE`,
+fixes added, built on GitHub's own macOS runners. It was ported from `nightly-0.2.100` (see "Port to
+0.2.181" below), which was ported from `main` (Madeira Nightly 0.2.29; see "Port to 0.2.100"). Madeira is GPL-3.0-or-later with the Madeira Converter Exception; see `LICENSE`,
 `LICENSE-EXCEPTION.md`, `LICENSES/` and `THIRD-PARTY-NOTICES.md`.
 
 ## Outside patch (kept exactly as supplied)
@@ -77,6 +77,30 @@ They are restored so the tree has the shape the build expects:
   and `build/tftrace/tftrace-x64.dll` come from the public Madeira repository (8b52c18).
 - Not restored: `app/Madeira/lib{gmp,gnutls,hogweed,nettle}.a` and `app/libdxmt_unix.a`.
   The build compiles these.
+
+## Port to 0.2.181
+
+Commits: the 0.2.181 source bundle imported on top of the 0.2.100 import (so `nightly-0.2.100`
+merges three ways), then that branch merged in. The bundle leaves out built files; the 593 that
+the 0.2.100 import had (prebuilt Windows DLLs and EXEs, `libmetalirconverter.dylib`, test
+programs, metallibs) are kept rather than deleted. `.gitmodules` stays removed.
+- Conflicts resolved by hand, keeping both sides: `WineProcessBridge.m` (0.2.181's per-game WCP
+  packages, `d3d11-package` / `d3d12-package`, next to the Graphics versions picker: a
+  `dxvk-version` / `vkd3d-version` wins, then a WCP package, then the bundle), `virtual_ios.c`,
+  `madeira_d3d12.c` (0.2.181's lazy-pipeline failure log with the pipeline memory census),
+  `ConfigCatalog.generated.swift`, `build-runtime-component.sh` (no submodule update).
+- `build/fex-patches/apply.sh`: 0.2.181's per-patch check, with this fork's folder-safe
+  `fex_apply`, and a patch below an applied one taken as applied (the fork's FEX edits change
+  the context of 0006 and 0017).
+- Patch numbers, after 0.2.181's own: FEX 0025/0026 (Stellar Blade) are 0029/0030; vkd3d-proton
+  0006-0014 are 0009-0017 (regenerated on 0.2.181's 0006-0008, no fuzz); KosmicKrisp 0010
+  (64-bit atomics) and 0011 (geometry shaders) are 0034/0035, after 0.2.181's 0010-0033. 0035 was
+  merged by hand with 0.2.181's 0014/0019, which changed the code the upstream GS work moved
+  into `kk_compile_msl()`. Each stack was applied to its real source (Mesa 26.3.1, the
+  vkd3d-proton v3.1 pin, the bundle's FEX) to check it.
+- Memory work carried over unchanged: MoltenVK 0001-0003 (built from source here), Madeira
+  D3D12's idle pipeline eviction and census (`pso-evict-idle`, `pso-evict-headroom-mb`,
+  `pso-mem-log`).
 
 ## Port to 0.2.100
 

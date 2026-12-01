@@ -20,6 +20,11 @@
 #include <utility>
 #include <mutex>
 
+namespace FEXCore::CPU {
+// MADEIRA [l1-null-guard]: defined in ArchHelpers/Arm64Emitter.cpp.
+bool IosL1NullGuardEnabled();
+} // namespace FEXCore::CPU
+
 namespace FEXCore {
 struct LookupCacheBaseLockToken {
 protected:
@@ -406,6 +411,16 @@ public:
 #endif
       for (size_t Way = 0; Way < L1_WAYS; ++Way) {
         if (L1Set[Way].GuestCode == Address) {
+          // MADEIRA [l1-null-guard] (second review SHOULD 1): a cleared entry kept its old HostCode with
+          // GuestCode 0, so a jump to RIP 0 matched it (here in FindBlock and in the emitted probes) and ran
+          // the stale code of another address. Clear to a RIP no guest can reach instead. Off: as before.
+          // Re-review SHOULD: also drop HostCode, so even a jump to RIP ~0 can't reach the old code. Every L1
+          // reader rejects host 0 with the guard on, so the "concurrent lookups" note below no longer applies.
+          if (CPU::IosL1NullGuardEnabled()) {
+            L1Set[Way].GuestCode = ~uintptr_t {0};
+            L1Set[Way].HostCode = 0;
+            continue;
+          }
           L1Set[Way].GuestCode = 0;
           // Leave HostCode as is, so that concurrent lookups won't read a null pointer
           // This is a soft guarantee for cross thread invalidation, as atomics are not used

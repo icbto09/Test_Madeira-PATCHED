@@ -477,6 +477,22 @@ static size_t basetype_arg_size( unsigned char fc )
     }
 }
 
+/* iOS-Madeira ml-erE163: the ml216/ml229 [ndr-shift]/[ndr-param] probe below takes
+ * every small integer in a parameter slot (a normal DWORD argument) for a shifted
+ * window and logs up to 90 "BAD"-looking lines per process. Off by default;
+ * env MADEIRA_NDR_PROBE = 1 turns it back on. Read once per process. */
+static BOOL madeira_ndr_probe_on(void)
+{
+    static LONG state = -1;   /* -1 unknown, 0 off, 1 on */
+    if (state < 0)
+    {
+        char v[4];
+        DWORD len = GetEnvironmentVariableA( "MADEIRA_NDR_PROBE", v, sizeof(v) );
+        state = (len == 1 && v[0] == '1');
+    }
+    return state;
+}
+
 void client_do_args( PMIDL_STUB_MESSAGE pStubMsg, PFORMAT_STRING pFormat, enum stubless_phase phase,
                      BOOLEAN fpu_args, unsigned short number_of_params, unsigned char *pRetVal )
 {
@@ -529,7 +545,8 @@ void client_do_args( PMIDL_STUB_MESSAGE pStubMsg, PFORMAT_STRING pFormat, enum s
         static int shift_reports;
         unsigned int j;
 
-        for (j = 0; pStubMsg->StackTop && j < number_of_params && shift_reports < 10; j++)
+        for (j = 0; shift_reports < 10 && madeira_ndr_probe_on() /* ml-erE163 */ &&
+                    pStubMsg->StackTop && j < number_of_params; j++)
         {
             const ULONG_PTR *slot = (const ULONG_PTR *)(pStubMsg->StackTop + params[j].stack_offset);
             ULONG_PTR here = slot[0];

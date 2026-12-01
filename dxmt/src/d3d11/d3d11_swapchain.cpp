@@ -170,6 +170,9 @@ public:
         Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
     commit_before_present_ =
         Config::getInstance().getOption<int>("d3d11.commitBeforePresent", 1) != 0;
+    madeira_probe_enabled_ = env::getEnvVar("MADEIRA_PRESENT_PROBE") == "1";
+    if (madeira_probe_enabled_)
+      WARN("[present-probe] on: logs 5 backbuffer pixels at present #30, #300, #900 (env.MADEIRA_PRESENT_PROBE = 0 turns it off)");
     WARN("[present] ml1175 commitBeforePresent=", commit_before_present_ ? 1 : 0,
          " (d3d11.commitBeforePresent=0 records the present into the frame's last chunk)");
     wsi::WsiMode current_mode;
@@ -815,6 +818,9 @@ public:
                                                : init_refresh_rate_),
                  preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
 
+    if (madeira_probe_enabled_)
+      MadeiraPresentProbe();
+
     auto &cmd_queue = device_->GetDXMTDevice().queue();
     /* ml1175: SUBMIT THE FRAME BEFORE ITS PRESENT.
      *
@@ -882,6 +888,81 @@ public:
 
     return hr;
   };
+
+  /* Diagnostic only (off unless env.MADEIRA_PRESENT_PROBE = 1). Reads 5 pixels
+   * of the backbuffer, as the game left it, just before the present is
+   * recorded. Goes through the ordinary D3D11 copy + staging Map path, so it
+   * uses no new GPU code. Called from Present1 with device_->mutex held (the
+   * mutex is recursive). All-equal pixels => the game drew nothing visible;
+   * varied pixels => the picture is lost after the backbuffer. */
+  void MadeiraPresentProbe() {
+    ++madeira_probe_n_;
+    if (!backbuffer_)
+      return;
+    if (madeira_probe_n_ != 30 && madeira_probe_n_ != 300 && madeira_probe_n_ != 900)
+      return;
+    const UINT w = backbuffer_desc_.Width, h = backbuffer_desc_.Height;
+    if (w < 8 || h < 8 || backbuffer_desc_.SampleDesc.Count > 1) {
+      Logger::warn(std::format("[present-probe] #{} skipped: {}x{} samples={}", madeira_probe_n_, w, h,
+                               backbuffer_desc_.SampleDesc.Count));
+      return;
+    }
+    D3D11_TEXTURE2D_DESC1 d = backbuffer_desc_;
+    d.Width = 5;
+    d.Height = 1;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.SampleDesc = {1, 0};
+    d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = 0;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    d.MiscFlags = 0;
+    ID3D11Texture2D1 *stage = nullptr;
+    /* v2 (Nov 28): a STAGING desc must go through CreateStagingTexture2D, as
+     * MTLD3D11Device::CreateTexture2D1 does for D3D11_USAGE_STAGING. v1 used
+     * CreateDeviceTexture2D, so Map found no staging resource and the R.E.P.O.
+     * run logged "[present-probe] Map failed". */
+    if (FAILED(dxmt::CreateStagingTexture2D(device_, &d, nullptr, &stage)) || !stage) {
+      Logger::warn("[present-probe] staging texture create failed");
+      return;
+    }
+    ID3D11Resource *src = nullptr;
+    backbuffer_->QueryInterface(__uuidof(ID3D11Resource), reinterpret_cast<void **>(&src));
+    ID3D11Resource *dst = nullptr;
+    stage->QueryInterface(__uuidof(ID3D11Resource), reinterpret_cast<void **>(&dst));
+    if (src && dst) {
+      const UINT xs[5] = {w / 2, 4, w - 5, 4, w - 5};
+      const UINT ys[5] = {h / 2, 4, 4, h - 5, h - 5};
+      for (UINT i = 0; i < 5; i++) {
+        D3D11_BOX box = {xs[i], ys[i], 0, xs[i] + 1, ys[i] + 1, 1};
+        device_context_->CopySubresourceRegion(dst, 0, i, 0, 0, src, 0, &box);
+      }
+      device_context_->Commit();
+      D3D11_MAPPED_SUBRESOURCE m = {};
+      if (SUCCEEDED(device_context_->Map(dst, 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
+        const bool wide = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                          d.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                          d.Format == DXGI_FORMAT_R16G16B16A16_UNORM;
+        const UINT bpt = wide ? 8 : 4;
+        std::string line;
+        for (UINT i = 0; i < 5; i++) {
+          const unsigned char *p = static_cast<const unsigned char *>(m.pData) + i * bpt;
+          line += " [";
+          for (UINT b = 0; b < bpt; b++)
+            line += std::format("{:02x}", p[b]);
+          line += "]";
+        }
+        Logger::warn(std::format("[present-probe] #{} fmt={} {}x{} centre,TL,TR,BL,BR:{}", madeira_probe_n_,
+                                 (unsigned)d.Format, w, h, line));
+        device_context_->Unmap(dst, 0);
+      } else {
+        Logger::warn("[present-probe] Map failed");
+      }
+    }
+    if (src) src->Release();
+    if (dst) dst->Release();
+    stage->Release();
+  }
 
   void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
     hud.begin();
@@ -1182,6 +1263,8 @@ private:
   double init_refresh_rate_ = DBL_MAX;
   int preferred_max_frame_rate = 0;
   bool commit_before_present_ = true;   /* ml1175 */
+  bool madeira_probe_enabled_ = false;  /* MADEIRA_PRESENT_PROBE, diagnostic only */
+  uint64_t madeira_probe_n_ = 0;
   HUDState hud;
   Rc<Presenter> presenter;
   ModeSetGuard modeset_guard_;

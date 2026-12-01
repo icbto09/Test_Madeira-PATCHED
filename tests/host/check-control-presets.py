@@ -28,6 +28,7 @@ presets = (app / 'TouchControlPresets.swift').read_text()
 
 # ---------------------------------------------------------------- Part A
 actions = content[content.index('enum ControlAction: Codable'):content.index('final class TouchControlsModel')]
+actions = actions.split('enum ButtonStyleOptions', 1)[0]   # 0.2.101: SwiftUI colours, not part of the layout core
 pure_touch = touch.split('// MARK: - Pure touch state', 1)[1].split('// MARK: - UIKit touch lifetime', 1)[0]
 pure_touch = pure_touch[pure_touch.index('struct GamepadSample'):]
 pure = presets.split('// MARK: - Pure preset state', 1)[1].split('// MARK: - Persistence', 1)[0]
@@ -319,6 +320,8 @@ with tempfile.TemporaryDirectory(prefix='madeira-presets-') as tmp:
     # CoreGraphics where it exists: on macOS, Foundation alone no longer gives CGRect
     # its members (midX, width, ...); Linux's Foundation still does.
     header = 'import Foundation\n#if canImport(CoreGraphics)\nimport CoreGraphics\n#endif\n#if canImport(SwiftUI)\nimport SwiftUI\n#endif\n'
+    # 0.2.101: stick-threshold's switch lives on the UIKit zone view, which the host does not compile
+    header += 'enum GestureZoneView { static var thresholdEnabled: Bool { true } }\n'
     src.write_text(header + actions + pure_touch + pure + tests)
     subprocess.run([os.environ.get('SWIFTC', 'swiftc'), str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
@@ -413,8 +416,8 @@ print('PASS: switches (opt-in built-in default and session slot), edit write-bac
 # held-back release at once, and a stale delayed release does nothing.
 button = function(content, 'struct TouchControlButton: View {')
 press = function(button, 'private func press(_ down: Bool) {')
-assert 'releaseHeldNow()' in press.split('if down {', 1)[1].split('return', 1)[0], 'a new press releases a held-back one first'
-assert 'guard left > 0 else { send(control.action, down: false); return }' in press, 'a long press releases at once'
+assert 'releaseHeldNow()' in press.split('case .key, .mouseLeft', 1)[1].split('if down {', 1)[1].split('return', 1)[0], 'a new press releases a held-back one first'
+assert 'guard left > 0 else { sendAll(down: false); return }' in press, 'a long press releases at once'
 assert 'guard holdToken == token, let action = heldAction else { return }' in press, 'a stale delayed release does nothing'
 held = function(button, 'private func releaseHeldNow() {')
 assert 'holdToken &+= 1' in held and 'send(action, down: false)' in held

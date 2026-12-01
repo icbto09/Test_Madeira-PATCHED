@@ -77,7 +77,9 @@ sm = body("static D3D_SHADER_MODEL mad_sm_ceiling(void) {")
 check("d3d12-sm-6-7 defaults to 0 and is read once",
       'v = mad_cfg_int_pe("d3d12-sm-6-7", 0) ? 1 : 0;' in sm and "static int v = -1;" in sm)
 check("6.7 (0x67) with the key, 6.6 without",
-      "return v ? (D3D_SHADER_MODEL)0x67 : D3D_SHADER_MODEL_6_6;" in sm)
+      "return v ? (D3D_SHADER_MODEL)0x67 : D3D_SHADER_MODEL_6_6;" in sm
+      # fork: d3d12-sm-max (60..67) can cap it further, so the choice is stored before returning
+      or "cap = v ? (D3D_SHADER_MODEL)0x67 : D3D_SHADER_MODEL_6_6;" in sm)
 check("the key is logged when on", "[d3d12-caps] sm-6-7=1 (d3d12-sm-6-7)" in sm)
 shader = SRC[SRC.index("    case D3D12_FEATURE_SHADER_MODEL: {"):]
 shader = shader[:shader.index("        return S_OK;")]

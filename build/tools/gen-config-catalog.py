@@ -328,10 +328,10 @@ OVERLAY = {
                         "XInput could list it twice. Read when the game first asks for a gamepad."},
     # madeira-bcd: Red Dead Redemption 2 on build 470, 1.5 GB of argument-ring chunks.
     "ind-probe": {"category": "Direct3D 12", "title": "ExecuteIndirect probe (diagnostic)",
-                "kind": "bool", "default": "1",
-                "note": "Default on. Every 3 s per pipeline, the first argument record of an ExecuteIndirect is read "
-                        "back by a small compute pass and logged as a [probe] line, 1500 lines at most. Each probe "
-                        "ends the open render pass. 0: no probes (Red Dead Redemption 2's list, build 476)."},
+                "kind": "bool", "default": "0",
+                "note": "Default off (engine review ml-er10: each probe ends the open render pass). 1: every 3 s per "
+                        "pipeline, the first argument record of an ExecuteIndirect is read back by a small compute "
+                        "pass and logged as a [probe] line, 1500 lines at most."},
     # madeira-bcd: Horizon Zero Dawn's refused shaders (build 475, 2026-10-09 16:20).
     "msc-unbounded-retry": {"category": "Direct3D 12", "title": "Retry refused shaders with sized unbounded ranges",
                 "kind": "bool", "default": "0",
@@ -768,6 +768,40 @@ OVERLAY = {
                 "note": "[dock-installers] on (default): a game in a Steam library on a connected drive (C:\\External\\<name>) has its install scripts read too, so its redistributables (VC++, PhysX) and registry values are set up before the first start, as Steam does. 0: only games inside drive_c, as before."},
     "env.MADEIRA_INSTALL_ALL_LIBRARIES": {"category": "Steam & Dock", "title": "Dock: shared redistributables from every Steam library", "kind": "bool", "default": "1",
                 "note": "[dock-installers] (Batman: Arkham Asylum, PhysXLoader.dll) on (default): Steam keeps shared redistributables (Steamworks Shared/_CommonRedist) in whichever library got them first, so every Steam library's copy is read, not only the game's own; the first copy of each program is used. 0: only the game's own library."},
+    "env.MADEIRA_PAD_CLAIM_RECHECK": {"category": "Controllers", "title": "Controller: claim the pad's events again if the first try had no window", "kind": "bool", "default": "1",
+                "note": "[pad-claim] on (default): if there was no key window at app start, try again every 0.5 s (up to 40 times), and again when a scene becomes active or a controller connects. 0: as in 0.2.100."},
+    "env.MADEIRA_TAP_PREMOVE_MS": {"category": "Windows, display & input", "title": "Touch mode tap: move the pointer first, press this many ms later", "kind": "int", "default": "80",
+                "note": "[tap-premove] a single Touch-mode tap moves the pointer first, then presses this many milliseconds later (0 to 500). 0: move and press in one event, as in 0.2.100."},
+    "env.MADEIRA_L4D2_WORKSHOP_SYNC": {"category": "Steam & Dock", "title": "Left 4 Dead 2: copy downloaded Workshop add-ons into addons", "kind": "bool", "default": "1",
+                "note": "[l4d2-workshop-sync] Left 4 Dead 2 (550) only, on by default: before a Dock start, copy each Workshop item Steam has already downloaded to left4dead2/addons/workshop. 0 (madeira.cfg): as in 0.2.100."},
+    "env.MADEIRA_DOCK_LAUNCH_FALLBACK": {"category": "Steam & Dock", "title": "Dock: no .exe launch option, take the best non-beta Windows one", "kind": "bool", "default": "1",
+                "note": "[dock-launch-fallback] (tModLoader) on by default: when no launch option is an .exe on disk, use the best Windows option that is not a beta branch instead of option 0. 0 (madeira.cfg): option 0, as before."},
+    "env.MADEIRA_MOUSE_STICK": {"category": "Windows, display & input", "title": "Touch controls: Mouse output for stick zones", "kind": "bool", "default": "1",
+                "note": "[ctl-mouse-stick] on (default): a stick gesture zone can move the mouse. 0: Mouse is not offered and an existing Mouse zone sends nothing."},
+    "env.MADEIRA_STICK_THRESHOLD": {"category": "Windows, display & input", "title": "Touch controls: extra action when a stick is pushed far", "kind": "bool", "default": "1",
+                "note": "[ctl-threshold] on (default): a stick zone can hold one extra action past a set point. 0: no row, nothing sent."},
+    "env.MADEIRA_GYRO_BUTTONS": {"category": "Controllers", "title": "Gyro aim: more activation buttons and a touch Gyro button", "kind": "bool", "default": "1",
+                "note": "[ctl-gyro-button] on (default): RT, A, B, X, Y, L3, R3 and an on-screen Gyro button can turn gyro aim on. 0: new choices hidden; a saved new choice acts as Always."},
+    "env.MADEIRA_BUTTON_LATCH": {"category": "Windows, display & input", "title": "Touch controls: latching buttons and a second action", "kind": "bool", "default": "1",
+                "note": "[ctl-latch] on (default): on-screen key/mouse buttons can latch and send a second key or button. 0: options hidden and ignored."},
+    "env.MADEIRA_BUTTON_STYLE": {"category": "Windows, display & input", "title": "Touch controls: button opacity and colour", "kind": "bool", "default": "1",
+                "note": "Per-button opacity and colour (no log line). 0: ignored and not offered."},
+    "env.MADEIRA_VCRT_PARENTS": {"category": "Wine server", "title": "Visual C++ ARM64 marker: leave parent registry keys ordinary", "kind": "bool", "default": "1",
+                "note": "[vcrt-arm64] on (default): only the arm64 leaf is volatile, so installers can write Runtimes\\X64 (Little Nightmares vc_redist error 1627). Only exactly 0 turns it off: parents volatile too, as in 0.2.100."},
+    "env.MADEIRA_ALIAS_TABLE_MAX": {"category": "FEX", "title": "Pool-alias table size", "kind": "int", "default": "1024",
+                "note": "How many pool-alias entries FEX keeps (Fallout 4: the 256-entry table filled up). 1 to 1024; 256 is the old cap."},
+    "env.MADEIRA_HALO_EXIT_RING": {"category": "FEX", "title": "Halo MCC: block ring dumped at exit (log only)", "kind": "bool", "default": "1",
+                "note": "[halo-mcc-exit-ring-1] on (default): MCC-Win64-Shipping.exe keeps the last translated blocks and logs them at exit. 0: off."},
+    "env.MADEIRA_DOCK_INSTALL_DIR_WAIT": {"category": "Steam & Dock", "title": "Dock: wait for Steam's install folder before error 41", "kind": "bool", "default": "1",
+                "note": "On (default): ask again every 500 ms for up to 10 s when Steam's install folder does not match yet, and log both paths. 0: as before."},
+    "env.MADEIRA_POOL_OCCUPANTS": {"category": "Memory", "title": "Log what fills the JIT pool window (log only)", "kind": "bool", "default": "1",
+                "note": "[pool-occupants] on (default): one line per large mapping below the pool window at start. 0: off."},
+    "env.MADEIRA_VERSION_LINE": {"category": "App & front end", "title": "Settings > About: version line", "kind": "bool", "default": "1",
+                "note": "On (default): the About page shows the version and build number. 0: section hidden."},
+    "env.MADEIRA_UPDATE_CHECK": {"category": "App & front end", "title": "Settings > About: check for a newer public build", "kind": "bool", "default": "1",
+                "note": "On (default): opening About fetches the public apps.json once and says if a newer build exists. 0: no network."},
+    "env.MADEIRA_ARIAL_FONT": {"category": "Wine core (ntdll)", "title": "Add an Arial-named fallback font", "kind": "bool", "default": "0",
+                "note": "Off (default). 1: copy the bundled Liberation Sans, renamed to the family Arial, into C:\\\\windows\\\\Fonts at launch unless a real Arial is there (RimWorld blank menu text). 0 does not remove copies already made."},
     "env.MADEIRA_BSD_SOCKETS": {"category": "Wine core (ntdll)", "title": "Wine: sockets that behave like the host's", "kind": "bool", "default": "1",
                 "note": "[bsd-sockets] (Overwatch 2): on (default): socket calls (connect, send, shutdown and the wait for a connection) follow the host's own behaviour, which Overwatch 2's network code expects. Credit: BOR1NG (Avery Felts), MetalSharp-Wine patch 0155, LGPL-2.1. 0: as before."},
     "env.MADEIRA_EC_ISEC_BOUND": {"category": "Wine core (ntdll)", "title": "Wine: bound a program's section-table lookup", "kind": "bool", "default": "1",
@@ -893,6 +927,17 @@ OVERLAY = {
                       "are vkd3d-proton's (Direct3D 12 on Vulkan, the bundle's vulkan/ folder) and Vulkan is on (see "
                       "vulkan). x64 programs only; read at session start; also from a game's own lines. Not "
                       "device-tested. \"1\" (ml1095, developer) runs madeira-d3d12's shader converter canary at app start."},
+    "d3d11-package": {"category": "Vulkan routes", "title": "DXVK package for this game", "kind": "text",
+                      "note": "wcp-import: the name of an imported DXVK .wcp package (Mods page, Graphics packages). With d3d11 = dxvk "
+                              "this game's d3d11.dll, d3d10core.dll and dxgi.dll come from that package instead of the app's own. "
+                              "Unset, or a package that is missing, uses the app's. Per game; read at session start. Experimental."},
+    "d3d12-package": {"category": "Vulkan routes", "title": "vkd3d-proton package for this game", "kind": "text",
+                      "note": "wcp-import: the name of an imported vkd3d-proton .wcp package. With d3d12 = vkd3d (or d3d11 = dxvk) "
+                              "this game's d3d12.dll and d3d12core.dll come from that package instead of the app's own. Unset, or a "
+                              "package that is missing, uses the app's. Per game; read at session start. Experimental."},
+    "env.MADEIRA_WCP_IMPORT": {"category": "Vulkan routes", "title": "Import graphics packages (.wcp)", "kind": "bool", "default": "1",
+                               "note": "On (default): the Mods page can import DXVK / vkd3d-proton .wcp packages and a game's "
+                                       "d3d11-package / d3d12-package lines are used. 0: the section is hidden and the lines are ignored."},
     "vulkan": {"category": "Vulkan routes", "title": "Vulkan library (x64)", "kind": "choice",
                "choices": [("", "Off, MoltenVK with d3d12 = vkd3d or d3d11 = dxvk"), ("moltenvk", "MoltenVK"),
                            ("kosmickrisp", "KosmicKrisp"), ("off", "Off")],
@@ -1317,7 +1362,8 @@ OVERLAY = {
                         "([phys-map], slot and window inventory) run every ~10 min instead of every minute, its zone "
                         "check and allocation probe every minute instead of every 2 s; mprotect_exec's per-call ERR "
                         "line is kept for the first 200 calls, then every 1000th. [xp], [xp-t], [xp-api] and "
-                        "[sync-census] keep their rates. Off (default): every diagnostic as before. Read at session start."},
+                        "[sync-census] keep their rates. Unset (default): the warmer's part of this from a 2400 MB footprint on "
+                        "(ml-er10), the samplers as before. 0: every diagnostic as before at any footprint. Read at session start."},
     # madeira-bcd: the runtime's native helper threads at utility QoS (build/ntdll-unix/thread_ios.c).
     "env.MADEIRA_ECO_NATIVE": {"category": "Wine core (ntdll)", "title": "Runtime helper threads on efficiency cores",
                 "kind": "bool", "default": "0",
@@ -1610,6 +1656,8 @@ OVERLAY = {
                         "env.MADEIRA_VCRT_ARM64_KEY = 1, so its bootstrap stops asking for the ARM64 Visual C++ redistributable "
                         "(Satisfactory, Subnautica 2). A MADEIRA_VCRT_ARM64_KEY line in madeira.cfg or the game's config wins. "
                         "0: only such a line sets it. Read at launch."},
+    "env.MADEIRA_VCRT_X64_KEY": {"category": "Wine core (ntdll)", "title": "x64 Visual C++ runtime marker", "kind": "text", "default": "",
+                "note": "Default empty: nothing written, except for an Unreal Engine game, which gets 1 automatically (env.MADEIRA_VCRT_X64_AUTO). 0 turns it off for a game. 1 (or a version): the session has the x64 Visual C++ 2015-2022 Installed marker (volatile keys; one the prefix has is left alone). Read at session start."},
     "env.MADEIRA_VCRT_ARM64_KEY": {"category": "Wine core (ntdll)", "title": "ARM64 Visual C++ runtime marker", "kind": "text", "default": "",
                 "note": "Default empty: nothing written, except for an Unreal Engine game, which gets 1 automatically "
                         "(env.MADEIRA_VCRT_ARM64_AUTO). 0 turns it off for a game. 1 (or a version such as 14.50.35717): the session has the ARM64 Visual "

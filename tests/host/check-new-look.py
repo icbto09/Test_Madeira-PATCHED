@@ -212,7 +212,9 @@ check('NewLookLinkRow(id: "set-" + page.key, title: L(page.title), action: { ope
       and '.padItem(id, cornerRadius: 12, inset: -6, opens: true, press: action)' in look,   # pad-pages: D-pad right opens the page
       "Settings rows: the page's coloured icon, a chevron, and the highlight")
 check("let banner = picked.isEmpty ? all.first.flatMap { $0.played != nil ? $0 : nil } : nil" in look
-      and "grid(banner.map { top in games.filter { $0.id != top.id } } ?? games)" in look,
+      # library-select: Select mode shows every game in the grid and no banner
+      and "grid(selecting ? games : (banner.map { top in games.filter { $0.id != top.id } } ?? games))" in look
+      and "if let banner, !selecting {" in look,
       "the Library's top card is the game played last, and that game is not in the grid below it (no game twice)")
 check("case let (a?, b?): return max(a, b)" in look and "$0.played != $1.played" in look
       and "SteamOwnedLibrary.shared.$playtime.map { $0.mapValues(\\.lastPlayed) }" in look,
@@ -262,7 +264,8 @@ check('sheets.epicGame = .init(id: game.key)' in srch and 'sheets.steamGame = .i
       "Search: a store game opens its store's page and its own sheet")
 check('setting: { searchPath.append(NewLookRoute.settings($0)) }' in library and 'store: { searchPath.append(NewLookRoute.store($0)) }' in library,
       'Search: a store or a Settings page opens inside the Search tab')
-check('storeGame: { game in lookPendingGame = game; searchPath.append(NewLookRoute.store(game.store)) }' in library
+check(('storeGame: { game in lookPendingGame = game; searchPath.append(NewLookRoute.store(game.store)) }' in library
+       or 'lookPendingGame = game; searchPath.append(NewLookRoute.store(game.store))' in library)
       and '.task { shown() }' in look and 'asyncAfter' not in srch,
       "Search: a store game's sheet opens once its store's page is up (no timer)")
 
@@ -323,7 +326,9 @@ check(look.count('guard let row = current(row, "') == 3 and 'Date().timeInterval
 check('NewLook.coverWidth(coverWidth * Double(pinch ?? 1), wide: wide)' in look and '.onChanged { value in pinch = value.magnification }' in look
       and '[new-look] cover size' in look and 'Picker("Cover size", selection: Binding(get: { NewLook.coverStep(coverWidth) }' in pages,
       'cover size: a live pinch, or Settings › Appearance › Cover size')
-check('if pinch == nil, Date().timeIntervalSince(pinchEnded) > 0.4 { open(game.entry) }' in look, 'a pinch never opens the cover under it')
+# library-select: the cover's tap goes through tap(game) (Select mode marks first), which keeps the pinch guard
+check('} else if pinch == nil, Date().timeIntervalSince(pinchEnded) > 0.4 {\n            open(game.entry)' in look
+      and 'Button { tap(game) } label: { NewLookCover(game: game) }' in look, 'a pinch never opens the cover under it')
 check('func detail(_ row: Row) -> String?' in look and 'L("about %@ left")' in look and 'downloads.detail(row)' in look,
       'Downloads: "1.2 GB of 13 GB · about 5 min left"')
 # (stock-apple) The ring's color is StockApple.ring: the label color with the switch on, the accent color with it off.

@@ -237,6 +237,17 @@ enum ResolutionChoices {
         own == defaultValue ? (globalValue ?? own) : own
     }
 
+    /// default-resolution-label: a game's Resolution picker names the plain default choice after
+    /// the global Resolution it follows ("Settings default · 1280×720"), so a game on it is seen to
+    /// use Settings. Unchanged when no global one is set, when it equals the default, or with
+    /// env.MADEIRA_RES_SETTINGS_LABEL = 0.
+    static func gameLabel(_ c: Choice) -> String {
+        guard c.value == defaultValue, let g = globalValue, g != defaultValue,
+              (MadeiraConfig.get("env.MADEIRA_RES_SETTINGS_LABEL") ?? ProcessInfo.processInfo.environment["MADEIRA_RES_SETTINGS_LABEL"]) != "0"
+        else { return c.label }
+        return "Settings default · " + g.replacingOccurrences(of: "x", with: "×")
+    }
+
     /// madeira-bcd: the screen's shape at `lines` lines, the width a multiple of 8.
     static func lines(_ s: Screen, _ lines: Int) -> (w: Int, h: Int) {
         (Int((Double(lines) * aspect(s) / 8).rounded()) * 8, lines)

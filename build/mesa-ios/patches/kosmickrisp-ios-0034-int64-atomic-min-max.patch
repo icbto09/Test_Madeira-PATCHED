@@ -10,10 +10,10 @@ library and the pipeline fails (PRAGMATA through vkd3d-proton: "Fatal D3D error
 compiling. When tN is read later the old value is lost; each rewrite logs a
 "[kk-i64atomic]" line saying how many were read. MADEIRA_KK_I64_ATOMIC_REWRITE = 0
 turns it off.
-
---- a/src/kosmickrisp/bridge/mtl_compiler.m
-+++ b/src/kosmickrisp/bridge/mtl_compiler.m
-@@ -333,4 +333,156 @@
+--- a/src/kosmickrisp/bridge/mtl_compiler.m	2026-11-30 23:04:07.648042365 -0800
++++ b/src/kosmickrisp/bridge/mtl_compiler.m	2026-11-30 23:04:47.183703592 -0800
+@@ -364,6 +364,158 @@
+    kk_arch_print(now);
  }
  
 +#include <ctype.h>
@@ -170,7 +170,9 @@ turns it off.
 +
  /* Compiler */
  mtl_compiler *
-@@ -362,5 +514,15 @@
+ mtl_new_compiler(mtl_device *device)
+@@ -393,7 +545,17 @@
+ {
     @autoreleasepool {
        id<MTL4Compiler> comp = kk_arch_pick((id<MTL4Compiler>)compiler);
 -      NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
@@ -187,3 +189,4 @@ turns it off.
 +      free(kk_i64_src);
  
        MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
+       opts.languageVersion = (MTLLanguageVersion)msl_version;

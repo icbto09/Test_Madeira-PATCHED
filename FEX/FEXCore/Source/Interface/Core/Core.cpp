@@ -160,6 +160,13 @@ uint32_t FEX_MadeiraSectionViews = 0;
 extern "C" {
 uint32_t FEX_MadeiraJitInvalCheck = 0;
 }
+/* madeira [smc-block] (ported from TimmyTurner51/fh6-wine-fex fex/0002-block-level-smc-validation.patch,
+ * FEX is MIT; permission also given by the author on Discord, per Cameron): 1 = under full SMC checks, one CRC
+ * per chunk of up to 255 bytes at block entry instead of one CRC per instruction. Off by default; the ARM64EC
+ * frontend turns it on with MADEIRA_EC_SMC_BLOCK=1. */
+extern "C" {
+uint32_t FEX_MadeiraSmcBlock = 0;
+}
 
 #if defined(FEX_IOS_HOST) && defined(_WIN32)
 /* iOS-Madeira ml460 (#75): pool-tail sweeper, implemented by the ARM64EC
@@ -1272,6 +1279,63 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       }
 
       uint64_t BlockInstructionsLength {};
+
+      /* madeira [smc-block]: one CRC of the DECODED bytes per chunk (<= 255 bytes, whole instructions) at block
+       * entry. Compared against InstBytes, not a second guest read, for the same reason as the per-instruction
+       * check below. A mismatch throws the block away and recompiles. Code that rewrites its own next instruction
+       * inside this block is not seen until the block is entered again (function-entry decrypt is). Left out of
+       * the port: the fork's "skip checks for non-writable code" half (needs writable-range tracking in the decoder). */
+      /* ml-erE002: not on a hot SMC page. Those pages are written many times a second (HotSpot's code cache),
+       * and only the per-instruction check below sees a write to the block's own next instruction. */
+      const bool BlockSMC = FEX_MadeiraSmcBlock && InstsInBlock != 0 && !HotSMCBlock &&
+                            (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection);
+      if (BlockSMC) {
+        size_t First = 0;
+        uint64_t Off = 0;
+        while (First < InstsInBlock) {
+          uint8_t Buf[255];
+          size_t Len = 0, Last = First;
+          while (Last < InstsInBlock) {
+            const auto& DI = Block.DecodedInstructions[Last];
+            if (DI.InstSize == 0 || !DI.TableInfo || Len + DI.InstSize > sizeof(Buf)) {
+              break;
+            }
+            std::memcpy(Buf + Len, DI.InstBytes, DI.InstSize);
+            Len += DI.InstSize;
+            ++Last;
+          }
+          if (Last == First) {
+            /* undecodable or oversize instruction: no bytes to check (the per-instruction path skips these too) */
+            if (Block.DecodedInstructions[First].InstSize == 0 || !Block.DecodedInstructions[First].TableInfo) {
+              ++First;
+              continue;
+            }
+            break; /* cannot happen: MAX_INST_SIZE is 15 */
+          }
+          const auto Value = FEXCore::Utils::crc32(Buf, Len);
+          auto AddrReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, Block.Entry + Off - GuestRIP);
+          auto CRC = WantsDiskCachePatching ? Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)(Block.Entry + Off), Len) :
+                                              Thread->OpDispatcher->Constant(Value);
+          auto Changed = Thread->OpDispatcher->_ValidateCode(CRC, AddrReg, static_cast<uint8_t>(Len));
+          auto Mismatch = Thread->OpDispatcher->CondJump(Changed);
+          auto Current = Thread->OpDispatcher->GetCurrentBlock();
+          auto Fail = FEX_MadeiraSectionViews ? Thread->OpDispatcher->CreateNewCodeBlockAfter(Current) : Thread->OpDispatcher->CreateNewCodeBlockAtEnd();
+          Thread->OpDispatcher->SetTrueJumpTarget(Mismatch, Fail);
+          Thread->OpDispatcher->SetCurrentCodeBlock(Fail);
+          Thread->OpDispatcher->StartNewBlock();
+          /* ml-erE002: resume at the block's first instruction, not at this chunk. Every chunk check runs at block
+           * entry, before any instruction of the block, so the chunks before this one have not run either. */
+          Thread->OpDispatcher->_ThreadRemoveCodeEntry(Thread->OpDispatcher->_EntrypointOffset(GPRSize, 0),
+                                                        Thread->OpDispatcher->_EntrypointOffset(GPRSize, Block.Entry - GuestRIP));
+          auto Next = Thread->OpDispatcher->CreateNewCodeBlockAfter(FEX_MadeiraSectionViews ? Fail : Current);
+          Thread->OpDispatcher->SetFalseJumpTarget(Mismatch, Next);
+          Thread->OpDispatcher->SetCurrentCodeBlock(Next);
+          Thread->OpDispatcher->StartNewBlock();
+          Off += Len;
+          First = Last;
+        }
+      }
+
       for (size_t i = 0; i < InstsInBlock; ++i) {
         uint64_t InstAddress = Block.Entry + BlockInstructionsLength;
 
@@ -1323,7 +1387,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // forever (0.2.83 log: "aligned: skipped" 8145 -> 536870865, no exception raised) instead of raising the
         // execute fault the protector waits for. FEX_MadeiraJitInvalCheck = 0 (MADEIRA_EC_JIT_INVAL=0): old code.
         const bool CheckThisInst = !FEX_MadeiraJitInvalCheck || (TableInfo && DecodedInfo->InstSize != 0);
-        if (CheckThisInst && (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || HotSMCBlock)) {
+        if (!BlockSMC && CheckThisInst && (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || HotSMCBlock)) {
           // Compare against the bytes the decoder read, not a second read of guest memory: code
           // rewritten between the two reads (HotSpot's `jmp $` placeholder replaced by the final jump
           // while a thread was translating it) would be checked against its new bytes but run as the

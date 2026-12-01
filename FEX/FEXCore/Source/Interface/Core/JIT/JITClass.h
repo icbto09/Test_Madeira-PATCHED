@@ -247,6 +247,40 @@ private:
     return ConvertSubRegSize8(Op);
   }
 
+  // Emits one LSE atomic instruction (EmitAtomic) on the address in MemSrc, accessing SizeBytes.
+  // PLA-244: on an iOS host an atomic that crosses 16 bytes takes an alignment fault, and its
+  // round trip through the Mach and Windows exception paths costs tens of microseconds. Check
+  // the address first and complete a split one through the dispatcher's SplitAtomicHandler,
+  // under the same lock the fault path takes; neither path changes NZCV.
+  template<typename EmitAtomicFn>
+  void EmitSplitAwareAtomic(ARMEmitter::Register MemSrc, uint32_t SizeBytes, EmitAtomicFn&& EmitAtomic) {
+#ifdef FEX_IOS_HOST
+    // Madeira off switch: MADEIRA_FEX_SPLIT_ATOMIC=0 emits the plain atomic (the fault path completes split ones).
+    static const bool SplitAtomicOff = [] { const char* V = getenv("MADEIRA_FEX_SPLIT_ATOMIC"); return V && V[0] == '0'; }();
+    if (SizeBytes > 1 && !SplitAtomicOff) {
+      ARMEmitter::ForwardLabel Inside16;
+      ARMEmitter::ForwardLabel Done;
+      // (MemSrc & 15) + SizeBytes > 16 when (MemSrc & 15) - (17 - SizeBytes) is not negative.
+      and_(ARMEmitter::Size::i64Bit, TMP1, MemSrc.X(), 15);
+      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 17 - SizeBytes);
+      (void)tbnz(TMP1, 63, &Inside16);
+      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SplitAtomicHandler));
+      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      blr(TMP1);
+      // SplitAtomicHandler finds the atomic at lr + 8.
+      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      (void)b(&Done);
+      (void)Bind(&Inside16);
+      [[maybe_unused]] const auto Before = GetCursorOffset();
+      EmitAtomic();
+      LOGMAN_THROW_A_FMT(GetCursorOffset() - Before == 4, "A split-aware atomic must be one instruction");
+      (void)Bind(&Done);
+      return;
+    }
+#endif
+    EmitAtomic();
+  }
+
   [[nodiscard]]
   static ARMEmitter::VectorRegSizePair ConvertSubRegSizePair16(const IR::IROp_Header* Op) {
     return ARMEmitter::ToVectorSizePair(ConvertSubRegSize16(Op));

@@ -638,6 +638,43 @@ enum StikJITHelper {
                 LogStore.shared.log(String(format: "[exe-window] could NOT widen the window to %dMB (kr=%d): something already "
                     + "holds [0x%lx,0x%lx) -- it stays 128MB, and an image larger than that cannot load at its base",
                     exeWinWantedMB, kr, Int(exeWinBase + exeWinSize), Int(exeWinBase) + (exeWinWantedMB << 20)), level: .error)
+                // ml-er4: name the first mapping in the wanted run, as ml1097 does for 0x140000000
+                // (log only). vm_region_64 gives the region at or above the start address.
+                let wantEnd = exeWinBase + wanted
+                var ba = exeWinBase + exeWinSize
+                var bs: vm_size_t = 0
+                var binfo = vm_region_basic_info_data_64_t()
+                var bcnt = mach_msg_type_number_t(MemoryLayout<vm_region_basic_info_data_64_t>.size / MemoryLayout<Int32>.size)
+                var bobj: mach_port_t = 0
+                let bkr = withUnsafeMutablePointer(to: &binfo) {
+                    $0.withMemoryRebound(to: Int32.self, capacity: Int(bcnt)) {
+                        vm_region_64(mach_task_self_, &ba, &bs, VM_REGION_BASIC_INFO_64, $0, &bcnt, &bobj)
+                    }
+                }
+                if bkr == KERN_SUCCESS && ba < wantEnd {
+                    var bdepth: natural_t = 0
+                    var bsinfo = vm_region_submap_info_data_64_t()
+                    var bscnt = mach_msg_type_number_t(MemoryLayout<vm_region_submap_info_data_64_t>.size / MemoryLayout<Int32>.size)
+                    var bsa = ba
+                    var bss: vm_size_t = 0
+                    _ = withUnsafeMutablePointer(to: &bsinfo) {
+                        $0.withMemoryRebound(to: Int32.self, capacity: Int(bscnt)) {
+                            vm_region_recurse_64(mach_task_self_, &bsa, &bss, &bdepth, $0, &bscnt)
+                        }
+                    }
+                    var bdl = Dl_info()
+                    let bnamed = dladdr(UnsafeRawPointer(bitPattern: UInt(ba)), &bdl) != 0
+                    let bimage = bnamed && bdl.dli_fname != nil ? String(cString: bdl.dli_fname) : "(no dyld image)"
+                    let gap = ba > exeWinBase + exeWinSize ? ba - (exeWinBase + exeWinSize) : 0
+                    LogStore.shared.log(String(format: "[exe-window] ml-er4: first blocker in [0x%lx,0x%lx): region 0x%lx+%luKB prot=%d/%d "
+                        + "user_tag=%u share=%d, %luMB above the window's end (the window could grow to %luMB); %@",
+                        Int(exeWinBase + exeWinSize), Int(wantEnd), Int(ba), Int(bs >> 10), binfo.protection,
+                        binfo.max_protection, bsinfo.user_tag, Int(bsinfo.share_mode), Int(gap >> 20),
+                        Int((exeWinSize + gap) >> 20), bimage), level: .error)
+                } else {
+                    LogStore.shared.log(String(format: "[exe-window] ml-er4: no mapping found in [0x%lx,0x%lx) (vm_region kr=%d, next region 0x%lx); "
+                        + "the failure (kr=%d) is not an occupant", Int(exeWinBase + exeWinSize), Int(wantEnd), bkr, Int(ba), kr), level: .error)
+                }
             }
         } else if exeWinWantedMB > 0 {
             LogStore.shared.log("[exe-window] exe-window-mb = \(exeWinWantedMB) ignored: the executable window is not held", level: .error)
@@ -683,6 +720,34 @@ enum StikJITHelper {
             let desc = holes.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
             LogStore.shared.log("ml1036: free holes >=64MB in [0x119000000,0x7000000000) with the window held: "
                 + (desc.isEmpty ? "NONE" : desc))
+            // [pool-occupants] LOG ONLY (env.MADEIRA_POOL_OCCUPANTS = 0 turns it off). The census names the free
+            // holes but not what fills the gaps between them: RE4 had three holes on 0.2.99 and two smaller ones on
+            // 0.2.101 (about 400-500 MB more mapped at launch) and nothing says what maps it. List the mappings of
+            // 8 MB or more in [0x119000000, 0x180000000) with their VM tag, protection and resident pages (the
+            // first 24), so the next sweep can compare two builds. Read-only: vm_region_recurse_64, no allocation.
+            if ProcessInfo.processInfo.environment["MADEIRA_POOL_OCCUPANTS"] != "0" {
+                var oa = vm_address_t(goodLow)
+                var logged = 0
+                while oa < 0x180000000 && logged < 24 {
+                    var osz: vm_size_t = 0
+                    var odepth: natural_t = 0
+                    var oinfo = vm_region_submap_info_data_64_t()
+                    var ocnt = mach_msg_type_number_t(MemoryLayout<vm_region_submap_info_data_64_t>.size / MemoryLayout<Int32>.size)
+                    let okr = withUnsafeMutablePointer(to: &oinfo) {
+                        $0.withMemoryRebound(to: Int32.self, capacity: Int(ocnt)) {
+                            vm_region_recurse_64(mach_task_self_, &oa, &osz, &odepth, $0, &ocnt)
+                        }
+                    }
+                    if okr != KERN_SUCCESS || oa >= 0x180000000 { break }
+                    if osz >= 8 << 20 {
+                        LogStore.shared.log(String(format: "[pool-occupants] 0x%lx+%luMB tag=%u prot=%d/%d share=%d resident=%u pages",
+                                                   Int(oa), Int(osz >> 20), oinfo.user_tag, oinfo.protection, oinfo.max_protection,
+                                                   Int(oinfo.share_mode), oinfo.pages_resident))
+                        logged += 1
+                    }
+                    oa += osz
+                }
+            }
             let largest = holes.map { $0.size }.max() ?? 0
             // madeira-bcd pool-pair (pool-split only): two runs ABOVE the window, split
             // only by the main thread's stack, can beat the largest single run when that

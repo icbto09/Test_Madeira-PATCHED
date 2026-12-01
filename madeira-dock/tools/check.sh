@@ -13,8 +13,13 @@ fi
 [[ -n "$compiler" ]] || { echo "No clang found; set HOST_CC to a clang with ASan/UBSan" >&2; exit 1; }
 output=.build/tests
 mkdir -p "$output"
+# ml-erE378: glibc hides strnlen (POSIX 2008) under plain -std=c11, so
+# friends_format.c failed this check on a Linux/WSL build host. _DEFAULT_SOURCE
+# only adds declarations; macOS and the mingw PE build are unchanged.
+feature=()
+[[ "$(uname -s)" == Linux ]] && feature=(-D_DEFAULT_SOURCE)
 for test in probe validation auth client_layout friends_format; do
-    "$compiler" -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    "$compiler" -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined ${feature[@]+"${feature[@]}"} \
         -Isrc "src/$test.c" "tests/test-$test.c" -o "$output/test-$test"
     "$output/test-$test"
 done

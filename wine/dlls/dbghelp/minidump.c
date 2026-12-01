@@ -1014,6 +1014,21 @@ static BOOL write_minidump(struct dump_context *dc)
     return TRUE;
 }
 
+/* iOS-Madeira ml-erE138: env MADEIRA_MINIDUMP_GATE = 0 turns the ml467 gate in
+ * MiniDumpWriteDump off. Read once per process. */
+static BOOL madeira_minidump_gate_on(void)
+{
+    static LONG gate = -1;   /* -1 unknown, 0 off, 1 on */
+    if (gate < 0)
+    {
+        char v[4];
+        DWORD len = GetEnvironmentVariableA( "MADEIRA_MINIDUMP_GATE", v, sizeof(v) );
+        gate = !(len == 1 && v[0] == '0');
+        if (!gate) ERR("[minidump-gate] rev=ml-erE138 off (env.MADEIRA_MINIDUMP_GATE = 0): real dumps\n");
+    }
+    return gate;
+}
+
 /******************************************************************
  *		MiniDumpWriteDump (DEBUGHLP.@)
  *
@@ -1042,7 +1057,11 @@ BOOL WINAPI MiniDumpWriteDump(HANDLE hProcess, DWORD pid, HANDLE hFile,
      * commit dump buffers (0xef20000 -> 0x166b0000, 1.5x growth) on every
      * retry, and the retry spiral ends in jetsam at 4096MB.  A dump of this
      * process is useless to us anyway: write a header-only file and report
-     * success so the worker finishes instantly and frees its buffers. */
+     * success so the worker finishes instantly and frees its buffers.
+     * ml-erE138: env MADEIRA_MINIDUMP_GATE = 0 writes real dumps again (to
+     * retest after wine 11.22's bcff0d415, or to keep a game's own crash dump).
+     * Default (unset or anything but "0"): gated as before. */
+    if (madeira_minidump_gate_on())
     {
         MINIDUMP_HEADER hdr;
         DWORD           written;

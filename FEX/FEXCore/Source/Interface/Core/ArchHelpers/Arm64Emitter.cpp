@@ -20,6 +20,7 @@
 #endif
 
 #include <array>
+#include <cstdlib>
 #include <tuple>
 #include <utility>
 
@@ -39,6 +40,28 @@ extern "C" uint32_t IosCallRetStackElided = 0;
 #endif
 
 namespace FEXCore::CPU {
+// MADEIRA [l1-null-guard]: see Arm64Emitter.h.
+bool IosL1NullGuardEnabled() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_L1_NULL_GUARD");
+    const bool On = !(Env && Env[0] == '0' && Env[1] == '\0');
+    LogMan::Msg::EFmt("[l1-null-guard] rev=l1-null-guard-3 {}", On ? "on" : "off (MADEIRA_FEX_L1_NULL_GUARD=0)");
+    return On;
+  }();
+  return Enabled;
+}
+
+// MADEIRA [tf-syscall-l1]: see Arm64Emitter.h.
+bool IosTfSyscallL1Enabled() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_TF_SYSCALL_L1");
+    const bool On = !(Env && Env[0] == '0' && Env[1] == '\0');
+    LogMan::Msg::EFmt("[tf-syscall-l1] rev=tf-syscall-l1-1 {}", On ? "on" : "off (MADEIRA_FEX_TF_SYSCALL_L1=0)");
+    return On;
+  }();
+  return Enabled;
+}
+
 
 // LLVM's preserve_all doc, this is used throughout this file and reproduced
 // here for reference:

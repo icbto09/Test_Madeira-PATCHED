@@ -215,9 +215,22 @@ bool InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
 #ifdef FEX_IOS_HOST
   {
     FEXCore::Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
-    LogMan::Msg::EFmt("[callret] zero-by-decommit rev=ml900 base={:#x} size={:#x} (was a full-range read scan, "
-                      "which materialised every page on Darwin)",
-                      reinterpret_cast<uint64_t>(Thread->CallRetStackBase), FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+    /* ml-erE098: this ERR line printed once per thread (334 lines in one CS2 log). Print it for the
+     * first thread of the process only. MADEIRA_FEX_CALLRET_LOG_ONCE=0 prints it for every thread again;
+     * unset or "1" = once. Read once. */
+    static std::once_flag LogModeOnce;
+    static bool LogEveryThread = false;
+    std::call_once(LogModeOnce, [] {
+      const char* Env = getenv("MADEIRA_FEX_CALLRET_LOG_ONCE");
+      LogEveryThread = Env && Env[0] == '0' && Env[1] == '\0';
+    });
+    static std::atomic<bool> LoggedOnce {false};
+    if (LogEveryThread || !LoggedOnce.exchange(true, std::memory_order_relaxed)) {
+      LogMan::Msg::EFmt("[callret] zero-by-decommit rev=ml900 base={:#x} size={:#x} (was a full-range read scan, "
+                        "which materialised every page on Darwin){}",
+                        reinterpret_cast<uint64_t>(Thread->CallRetStackBase), FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE,
+                        LogEveryThread ? "" : " [ml-erE098: first thread only, MADEIRA_FEX_CALLRET_LOG_ONCE=0 logs all]");
+    }
   }
 #endif
 

@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/OpcodeDispatcher.h"
 #include "Interface/Core/X86Tables/X86Tables.h"
+#include "Interface/Core/IosMultiblock.h"
 #include "Interface/Core/LookupCache.h"
 
 #include <array>
@@ -1170,10 +1171,10 @@ void Decoder::BranchTargetInMultiblockRange() {
   const auto InstEnd = DecodeInst->PC + DecodeInst->InstSize;
 
   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
-    if (ExecutableRangeWritable && CTX->AreMonoHacksActive()) {
+    if (!DecodesPastCall(ExecutableRangeWritable, CTX->AreMonoHacksActive())) {
       // Mono generated code often contains noreturn calls with garbage following them, and calls are always backpatched
       // after CIL compilation leading to n recompiles for a multiblock with n calls. Choose to minimize stutters over
-      // raw performance and disable tracking past calls for mono generated code.
+      // raw performance and disable tracking past calls for mono generated code (on iOS, all writable code: IosMultiblock.h).
       return;
     }
 

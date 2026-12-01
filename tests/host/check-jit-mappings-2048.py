@@ -67,7 +67,7 @@ assert re.search(r'if \(!ios_jit_mapping_has_room\( image_base, image_size \)\)\
                  r'errno = ENOMEM;\s*return -1;\s*\}', body), 'refusal shape'
 site = native.index('if (!ios_jit_mapping_has_room( image_base, image_size ))')
 assert native.index('if (!ios_image_view_readable( image_base, image_size ))', site - 3000) < site
-for later in ('offset = ios_pool_alloc_range_tagged(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag);',
+for later in ('offset = ios_pool_alloc_range_vm(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag);',
               'memcpy((char *)jit_rw_base + offset, image_base, image_size);',
               'ios_jit_add_mapping(image_base, (char *)jit_rx_base + offset, image_size);'):
     assert native.index(later, site) > site, later

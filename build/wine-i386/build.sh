@@ -165,6 +165,19 @@ EOF
     "$STRIP" -o "$DEST/d3d9.dll" build-pe-i386/src/d3d9shim/d3d9shim.dll
     "$STRIP" -o "$DEST/d3d9shim.dll" build-pe-i386/src/d3d9shim/d3d9shim.dll
     "$STRIP" -o "$DEST/d3d9-emulated.dll" build-pe-i386/src/d3d9/d3d9.dll
+    # ml-erE152: the shipped d3d9-emulated.dll is stripped, so a crash offset
+    # (d3d9-emulated.dll+0x...) could only be read by hand-disassembly. Keep the
+    # unstripped DLL and a sorted symbol list beside the build, NOT in the app
+    # farm/IPA. Addresses in the list are ImageBase + RVA (ImageBase is line 1).
+    SYM="$B/symbols"
+    mkdir -p "$SYM"
+    cp build-pe-i386/src/d3d9/d3d9.dll "$SYM/d3d9-emulated.unstripped.dll"
+    if { "$OBJDUMP" -p "$SYM/d3d9-emulated.unstripped.dll" | sed -n '/^ImageBase/p' &&
+         "$TC/llvm-nm" -n "$SYM/d3d9-emulated.unstripped.dll"; } > "$SYM/d3d9-emulated.sym.txt"; then
+        echo "== ml-erE152 kept $SYM/d3d9-emulated.unstripped.dll and d3d9-emulated.sym.txt (store with the nightly, not in the IPA) =="
+    else
+        echo "WARNING: ml-erE152 could not write $SYM/d3d9-emulated.sym.txt (the unstripped DLL is still kept)" >&2
+    fi
     echo "== installed DXMT i386 d3d11/dxgi/d3d10core/winemetal and d3d9 (shim + emulated) =="
 fi
 

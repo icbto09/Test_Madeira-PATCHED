@@ -100,8 +100,7 @@ static LONG                  d3d9shim_table_ready;
 static void
 table_init(void)
 {
-    if (InterlockedCompareExchange(&d3d9shim_table_ready, 1, 0) == 0)
-        InitializeCriticalSection(&d3d9shim_table_cs);
+    d3d9shim_cs_once(&d3d9shim_table_cs, &d3d9shim_table_ready); /* ml-erE211 */
 }
 
 static void

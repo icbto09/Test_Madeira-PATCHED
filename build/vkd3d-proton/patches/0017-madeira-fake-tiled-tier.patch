@@ -2,7 +2,7 @@ vkd3d-proton: MADEIRA_VKD3D_FAKE_TILED, a tiled tier without sparse binding
 
 Madeira, 2026-11-30. LGPL-2.1-or-later like vkd3d-proton.
 
-KosmicKrisp has no sparse binding, so vkd3d reports TiledResourcesTier 0 (and 0007
+KosmicKrisp has no sparse binding, so vkd3d reports TiledResourcesTier 0 (and 0010
 keeps it there under a feature level override, because real reserved resources
 crashed). PRAGMATA then never creates its 41 reserved buffers, and its render thread
 looks a resource up in a remap table (reserved buffer -> placed buffer) that is
@@ -14,10 +14,11 @@ that reports no tier, report tier N. Independently of the variable, a driver wit
 sparse binding now makes every reserved resource with the fallback this file already
 had for formats a driver cannot make sparse: a fully backed committed resource whose
 UpdateTileMappings/CopyTileMappings are ignored.
-
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index f70de79..542bbba 100644
 --- a/libs/vkd3d/command.c
 +++ b/libs/vkd3d/command.c
-@@ -23625,6 +23625,14 @@
+@@ -23625,6 +23625,14 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue
              iface, dst_resource, dst_region_start_coordinate, src_resource,
              src_region_start_coordinate, region_size, flags);
  
@@ -32,9 +33,11 @@ UpdateTileMappings/CopyTileMappings are ignored.
      sub.type = VKD3D_SUBMISSION_BIND_SPARSE;
      sub.bind_sparse.mode = VKD3D_SPARSE_MEMORY_BIND_MODE_COPY;
      sub.bind_sparse.bind_count = region_size->NumTiles;
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index f3856af..81820d7 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -10297,6 +10297,37 @@
+@@ -10297,6 +10297,37 @@ static void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
      }
  }
  
@@ -72,7 +75,7 @@ UpdateTileMappings/CopyTileMappings are ignored.
  static void d3d12_device_caps_override(struct d3d12_device *device)
  {
      D3D12_TILED_RESOURCES_TIER tiled_tier_before;
-@@ -10416,6 +10447,7 @@
+@@ -10416,6 +10447,7 @@ static void d3d12_device_caps_init(struct d3d12_device *device)
  
      d3d12_device_caps_override(device);
      d3d12_device_caps_override_application(device);
@@ -80,9 +83,11 @@ UpdateTileMappings/CopyTileMappings are ignored.
  }
  
  static void vkd3d_init_shader_extensions(struct d3d12_device *device)
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index efdef68..e3a95b2 100644
 --- a/libs/vkd3d/resource.c
 +++ b/libs/vkd3d/resource.c
-@@ -4933,6 +4933,23 @@
+@@ -4933,6 +4933,23 @@ static HRESULT d3d12_resource_create_reserved_vkd3d(struct d3d12_device *device,
      struct d3d12_resource *object;
      HRESULT hr;
  

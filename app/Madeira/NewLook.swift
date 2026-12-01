@@ -1022,6 +1022,10 @@ struct NewLookStoresPage: View {
     var top = 0
     let open: (NewLookStore) -> Void
     let desktop: () -> Void
+    /// ml2260: opens Steam Big Picture's page; nil leaves the row out.
+    var bigPicture: (() -> Void)? = nil
+    /// ml2260: observed, so toggling Settings > Appearance > Steam Big Picture updates this page at once.
+    @AppStorage(LibraryEntry.bigPictureKey) private var bigPictureOn = false
     @ObservedObject private var steam = SteamOwnedLibrary.shared
     @ObservedObject private var epic = EpicLibrary.shared
     @ObservedObject private var gog = GOGLibrary.shared
@@ -1052,6 +1056,13 @@ struct NewLookStoresPage: View {
                 NewLookLinkRow(id: "st-desktop", title: L("Windows Desktop"), note: L("Run installers and other Windows programs."),
                                action: desktop) {
                     NewLookBadge(symbol: "desktopcomputer", color: Color(uiColor: .systemGray))
+                }
+                // ml2260: Valve's client in Big Picture (gamepad UI) inside the Wine desktop.
+                if let bigPicture, bigPictureOn, LibraryEntry.steamClientInstalled {
+                    NewLookLinkRow(id: "st-big-picture", title: L("Steam Big Picture"), note: L("Valve's gamepad screen: your Steam library, friends and settings."),
+                                   action: bigPicture) {
+                        NewLookBadge(symbol: "gamecontroller", color: Color(uiColor: .systemBlue))
+                    }
                 }
             }
         }
@@ -1409,6 +1420,7 @@ struct NewLookLibraryPage: View {
     /// "Loading your games…" has shown for a while: Try Again shows under it.
     @State private var slowLoad = false
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var select = LibrarySelect.shared
 
     var body: some View {
         let all = ready.all
@@ -1467,11 +1479,13 @@ struct NewLookLibraryPage: View {
                 // top, then the grid). Only under All: one store's games show just the grid. The top
                 // card's game is not in the grid below it (Cameron, Nov 11: it showed twice).
                 let banner = picked.isEmpty ? all.first.flatMap { $0.played != nil ? $0 : nil } : nil
-                if let banner {
+                // Select mode shows every game in the grid (the banner's game too) and no banner.
+                let selecting = LibrarySelect.shared.selecting
+                if let banner, !selecting {
                     NewLookBanner(game: banner, wide: width >= 600, play: { play(banner.entry) }, open: { open(banner.entry) })
                 }
                 if storeNames.count > 1 { storePicker(storeNames, picked: picked) }
-                grid(banner.map { top in games.filter { $0.id != top.id } } ?? games)
+                grid(selecting ? games : (banner.map { top in games.filter { $0.id != top.id } } ?? games))
             }
         }
         // The Library reads every store's installed games when it opens, and again after a game
@@ -1504,28 +1518,44 @@ struct NewLookLibraryPage: View {
         }
     }
 
+    /// A tap: opens the game, or in Select mode marks or unmarks a game that can be removed.
+    private func tap(_ game: LibraryReadyGame) {
+        if select.tapped(game) {
+            return
+        } else if pinch == nil, Date().timeIntervalSince(pinchEnded) > 0.4 {
+            open(game.entry)
+        }
+    }
+
     private func grid(_ games: [LibraryReadyGame]) -> some View {
         let wide = width >= 600
         let minimum = NewLook.coverWidth(coverWidth * Double(pinch ?? 1), wide: wide)
         let spacing: CGFloat = 12
         let columns = max(2, Int((width + spacing) / (minimum + spacing)))
         let ids = games.map(\.padID)
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: columns),
+        let cells = LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: columns),
                          alignment: .leading, spacing: 16) {
             // Identified by the highlight's own ids, so scrolling to a cover not drawn yet works.
             ForEach(games, id: \.padID) { game in
-                Button { if pinch == nil, Date().timeIntervalSince(pinchEnded) > 0.4 { open(game.entry) } } label: { NewLookCover(game: game) }
+                Button { tap(game) } label: { NewLookCover(game: game) }
                     .buttonStyle(LibraryCardButtonStyle())
-                    // Touch and hold: the same two things a tap and the game's page offer (Apple rulebook 9.19).
+                    .librarySelectMark(game)
+                    // Touch and hold: the same two things a tap and the game's page offer (Apple rulebook 9.19), and Uninstall.
                     .contextMenu {
-                        Button { play(game.entry) } label: { Label("Play", systemImage: "play.fill") }
-                        Button { open(game.entry) } label: { Label("Game Page", systemImage: "info.circle") }
+                        if !select.selecting {
+                            Button { play(game.entry) } label: { Label("Play", systemImage: "play.fill") }
+                            Button { open(game.entry) } label: { Label("Game Page", systemImage: "info.circle") }
+                            if select.active, let row = StorageModel.libraryRow(for: game.entry) {
+                                Button(role: .destructive) { select.ask([row]) } label: { Label(L("Uninstall"), systemImage: "trash") }
+                            }
+                        }
                     }
                     // A opens the game's page, X plays, Menu opens the page too (its settings: Apple rulebook 12.31).
                     .padItem("g-" + game.id, cornerRadius: 16, grid: "library",
-                             play: { play(game.entry) }, menu: { open(game.entry) }) { open(game.entry) }
+                             play: { if !select.selecting { play(game.entry) } }, menu: { if !select.selecting { open(game.entry) } }) { tap(game) }
             }
         }
+        let styled = cells
         .onAppear { PadHighlight.shared.setGrid("library", ids: ids, columns: columns) }
         .onChange(of: ids) { _, new in PadHighlight.shared.setGrid("library", ids: new, columns: columns) }
         .onChange(of: columns) { _, new in PadHighlight.shared.setGrid("library", ids: ids, columns: new) }
@@ -1544,6 +1574,183 @@ struct NewLookLibraryPage: View {
                 coverWidth = stored
                 LogStore.shared.log("[new-look] cover size \(Int(stored)) (\(columns) across)")
             })
+        return VStack(alignment: .leading, spacing: 12) {
+            if select.selecting { LibrarySelectBar(games: games) }
+            styled
+        }
+        .librarySelectHost()
+    }
+}
+
+/// Select and Uninstall in the Library (Cameron, Nov 28): pick game cards and delete each card and its game, or
+/// touch and hold one card for Uninstall. The removal is the Storage screen's own (StorageModel: each store's
+/// uninstall, a program's library entry and folder), with its confirm sheet. env.MADEIRA_LIBRARY_SELECT = 0:
+/// no Select button and no Uninstall in the hold menu, as in 0.2.180. Read once.
+@MainActor final class LibrarySelect: ObservableObject {
+    static let shared = LibrarySelect()
+    static let enabled = MadeiraConfig.flag("MADEIRA_LIBRARY_SELECT")
+    /// Select needs Storage's delete (env.MADEIRA_STORAGE_DELETE = 0 turns both off).
+    var active: Bool { Self.enabled && StorageUsage.deleteEnabled }
+    @Published var selecting = false
+    /// LibraryReadyGame.id of the marked cards.
+    @Published var selected = Set<String>()
+    /// The confirm sheet that is up was asked from the Library.
+    @Published var askedHere = false
+    @Published var confirming = false
+    /// Storage's own "Also delete the program's folder" (saved in UserDefaults) as it was before a Library
+    /// delete turned it on; put back when that delete ends or is cancelled, so the Storage screen keeps its choice.
+    var savedAlsoFiles: Bool?
+    func restoreAlsoFiles() {
+        if let v = savedAlsoFiles { StorageModel.shared.alsoFiles = v; savedAlsoFiles = nil }
+    }
+
+    /// A tap in Select mode marks or unmarks a game that can be removed. True: the tap was used.
+    func tapped(_ game: LibraryReadyGame) -> Bool {
+        guard selecting else { return false }
+        if StorageModel.libraryRow(for: game.entry) != nil { toggle(game.id) }
+        return true
+    }
+
+    func begin() { guard active else { return }; selecting = true; selected = [] }
+    func end() { selecting = false; selected = [] }
+    func toggle(_ id: String) { if selected.contains(id) { selected.remove(id) } else { selected.insert(id) } }
+
+    /// The confirm sheet for these (Delete the card and the game; a program's folder goes too).
+    func ask(_ rows: [StorageRow]) {
+        let model = StorageModel.shared
+        guard active, !rows.isEmpty else { return }
+        if model.ask(rows) { if savedAlsoFiles == nil { savedAlsoFiles = model.alsoFiles }; model.alsoFiles = true; askedHere = true; confirming = true; selecting = false; selected = [] }
+    }
+}
+
+extension StorageModel {
+    /// The Storage row for a Library card, or nil when it cannot be removed here (a game installed by the
+    /// Steam client itself, a tool, one not installed). Built from the card, with no folder scan.
+    @MainActor static func libraryRow(for entry: LibraryEntry) -> StorageRow? {
+        guard entry.desktop != true else { return nil }
+        if let id = entry.steamAppID {
+            guard let game = SteamGamesModel.shared.games.first(where: { $0.id == id && $0.installed }),
+                  SteamInstallPaths.isManaged(library: game.library) else { return nil }
+            return StorageRow(id: "steam-\(id)", title: game.name, detail: L("Steam"),
+                              bytes: (entry.folderBytes ?? 0) > 0 ? entry.folderBytes : nil, kind: .steam(id),
+                              names: [game.name, game.installDir])
+        }
+        if let key = entry.epicAppName {
+            guard let game = EpicLibrary.shared.installed[key] else { return nil }
+            return StorageRow(id: "epic-\(key)", title: game.title, detail: L("Epic Games"), bytes: nil, kind: .epic(key), names: [game.title])
+        }
+        if let key = entry.gogProductID {
+            guard let game = GOGLibrary.shared.installed[key] else { return nil }
+            return StorageRow(id: "gog-\(key)", title: game.title, detail: "GOG", bytes: nil, kind: .gog(key), names: [game.title])
+        }
+        if let key = entry.eaOfferID {
+            guard let game = EALibrary.shared.installed[key] else { return nil }
+            return StorageRow(id: "ea-\(key)", title: game.title, detail: L("EA app"), bytes: nil, kind: .ea(key), names: [game.title])
+        }
+        if let key = entry.itchGameID {
+            guard let game = ItchLibrary.shared.installed[key] else { return nil }
+            return StorageRow(id: "itch-\(key)", title: game.title, detail: "itch.io", bytes: nil, kind: .itch(key), names: [game.title])
+        }
+        let exe = ((entry.relativePath as NSString).lastPathComponent as NSString).deletingPathExtension
+        let folder = (entry.relativePath as NSString).deletingLastPathComponent
+        return StorageRow(id: "program-\(entry.id.uuidString)", title: entry.title,
+                          detail: folder.isEmpty ? L("Added program") : folder,
+                          bytes: (entry.folderBytes ?? 0) > 0 ? entry.folderBytes : nil, kind: .program(entry.id),
+                          names: [entry.title, (folder as NSString).lastPathComponent, exe])
+    }
+}
+
+/// Select mode's bar: Cancel, how many are marked, Select All, and the red Delete.
+struct LibrarySelectBar: View {
+    let games: [LibraryReadyGame]
+    @ObservedObject private var select = LibrarySelect.shared
+    var body: some View {
+        let removable = games.filter { StorageModel.libraryRow(for: $0.entry) != nil }
+        let marked = games.filter { select.selected.contains($0.id) }
+        let all = marked.count == removable.count && !removable.isEmpty
+        let rows = marked.compactMap { StorageModel.libraryRow(for: $0.entry) }
+        VStack(spacing: 6) {
+            HStack {
+                Button(L("Cancel")) { select.end() }
+                    .padItem("lib-select-cancel", cornerRadius: 12) { select.end() }
+                Spacer()
+                Text(marked.isEmpty ? L("Select Games") : String(format: L("%d Selected"), marked.count)).font(.headline)
+                Spacer()
+                Button(all ? L("Select None") : L("Select All")) { select.selected = all ? [] : Set(removable.map(\.id)) }
+                    .padItem("lib-select-all", cornerRadius: 12) { select.selected = all ? [] : Set(removable.map(\.id)) }
+            }
+            .frame(minHeight: 44)
+            Button(role: .destructive) { select.ask(rows) } label: {
+                Text(String(format: L("Delete (%d)"), marked.count)).fontWeight(.semibold).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large)
+            .disabled(marked.isEmpty)
+            .padItem("lib-select-go", capsule: true) { if !marked.isEmpty { select.ask(rows) } }
+        }
+        .padding(12)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: NewLook.cardRadius, style: .continuous))
+    }
+}
+
+/// Select mode on a cover: a mark in the corner, and a game that cannot be removed here dims.
+struct LibrarySelectMark: ViewModifier {
+    let game: LibraryReadyGame
+    @ObservedObject private var select = LibrarySelect.shared
+    func body(content: Content) -> some View {
+        let removable = select.selecting && StorageModel.libraryRow(for: game.entry) != nil
+        let marked = select.selected.contains(game.id)
+        content
+            .overlay(alignment: .topTrailing) {
+                if removable {
+                    Image(systemName: marked ? "checkmark.circle.fill" : "circle")
+                        .font(.title2).symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, marked ? Color.accentColor : Color.black.opacity(0.35))
+                        .padding(6).accessibilityHidden(true)
+                }
+            }
+            .opacity(select.selecting && !removable ? 0.4 : 1)
+    }
+}
+
+/// The confirm sheet (the Storage screen's own) and what a Library delete did. Dismissing the sheet
+/// never clears the list: its Delete button dismisses first and starts the removal a moment later.
+struct LibrarySelectHost: ViewModifier {
+    @ObservedObject private var select = LibrarySelect.shared
+    @ObservedObject private var storage = StorageModel.shared
+    @State private var resultText: String?
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: storage.running) { old, now in
+                guard old, !now, select.askedHere else { return }
+                select.askedHere = false
+                select.restoreAlsoFiles()   // the removal read it when it started
+                resultText = storage.report.joined(separator: "\n")
+                storage.report = []
+            }
+            .alert(L("Delete"), isPresented: Binding(get: { resultText != nil }, set: { if !$0 { resultText = nil } })) {
+                Button(L("OK"), role: .cancel) { resultText = nil }
+            } message: { Text(resultText ?? "") }
+            .sheet(isPresented: $select.confirming, onDismiss: {
+                // Cancelled or swiped away (a started removal has cleared the list and is running).
+                if !storage.running { if !storage.pending.isEmpty { storage.pending = [] }; select.askedHere = false; select.restoreAlsoFiles() }
+            }) { StorageConfirmSheet() }
+    }
+}
+extension View {
+    func librarySelectMark(_ game: LibraryReadyGame) -> some View { modifier(LibrarySelectMark(game: game)) }
+    func librarySelectHost() -> some View { modifier(LibrarySelectHost()) }
+}
+
+/// The Library bar's Select button (Done while selecting).
+struct LibrarySelectButton: View {
+    @ObservedObject private var select = LibrarySelect.shared
+    @AppStorage(FluxLook.key) private var consoleLook = true
+    var body: some View {
+        // The console look's rail (env.MADEIRA_GRID_LIBRARY = 0) has no Select mode: no button there.
+        if !(FluxLook.allowed && consoleLook && !GridLibrary.enabled) {
+        Button(select.selecting ? L("Done") : L("Select")) { select.selecting ? select.end() : select.begin() }
+            .padItem("lib-select", capsule: true) { select.selecting ? select.end() : select.begin() }
+        }
     }
 }
 
@@ -1608,6 +1815,8 @@ struct NewLookBanner: View {
 }
 
 /// A cover, the game's name, and its store and when it was played.
+enum LibraryScrollShadow { static let on = MadeiraConfig.flag("MADEIRA_LIBRARY_SCROLL_SHADOW") }
+
 struct NewLookCover: View {
     let game: LibraryReadyGame
     @Environment(\.libraryCardPressed) private var pressed
@@ -1616,7 +1825,16 @@ struct NewLookCover: View {
             LibraryArtwork(entry: game.entry).aspectRatio(2.0 / 3.0, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.3), radius: 9, y: 6)
+                // (library-scroll-shadow) The shadow comes from a plain rounded rectangle behind the cover, not from the
+                // clipped picture: the blur is then of a simple shape the GPU can cache, not of every cover's pixels each frame.
+                // env.MADEIRA_LIBRARY_SCROLL_SHADOW = 0: the shadow on the picture itself, as in 0.2.180. Read once.
+                .background {
+                    if LibraryScrollShadow.on {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black)
+                            .shadow(color: .black.opacity(0.3), radius: 9, y: 6)
+                    }
+                }
+                .shadow(color: .black.opacity(LibraryScrollShadow.on ? 0 : 0.3), radius: LibraryScrollShadow.on ? 0 : 9, y: LibraryScrollShadow.on ? 0 : 6)
                 .scaleEffect(pressed ? 0.95 : 1)
                 .animation(.spring(response: 0.3, dampingFraction: 0.7), value: pressed)
             Text(game.entry.title).font(.subheadline.weight(.semibold)).lineLimit(2).foregroundStyle(.primary)
@@ -1947,6 +2165,9 @@ struct NewLookSettingsList: View {
     var top = 0
     let enableJIT: () -> Void
     let open: (SettingsPages.Page) -> Void
+    /// Store icons (Change Icon moved here from the stores' own pages): the store whose picture is being changed.
+    @ObservedObject private var storeIcons = NewLookStoreIcons.shared
+    @State private var iconStore: NewLookStore?
     /// false: only how things stand, without the rows of pages (the console look's Overview;
     /// its rail lists the pages: FluxScreens.swift).
     var listsPages = true
@@ -1976,6 +2197,10 @@ struct NewLookSettingsList: View {
                     .padItem("status", cornerRadius: 12, inset: -6) { starter.start(enableJIT) }
                 }
                 if let memory { LabeledContent(L("Memory+"), value: memory ? L("On") : L("Off")) }
+                // (signing-expiry-warning) Only for a copy whose signing runs out weekly.
+                if SigningRefresh.warningEnabled, SigningRefresh.shared.weekly {
+                    LabeledContent(L("Signing"), value: SigningRefresh.shared.expiryText)
+                }
                 LabeledContent(L("Free space"), value: free.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "–")
                 LabeledContent(L("Games ready"), value: String(games.all.count))
             } header: {
@@ -2000,6 +2225,23 @@ struct NewLookSettingsList: View {
                     }
                 }
             }
+            // Change Icon, as the stores' own pages had it. Only when those pages are gone from the Stores tab
+            // (env.MADEIRA_STORES_DESKTOP_BUTTON = 0 keeps them, and the icon change stays there).
+            if StockStoreListPage.desktopButton {
+                Section {
+                    ForEach(NewLookStore.shown) { store in
+                        NewLookLinkRow(id: "set-icon-" + store.rawValue, title: store.name,
+                                       value: storeIcons.has(store) ? L("Custom") : nil,
+                                       action: { iconStore = store }) {
+                            NewLookStoreIcon(store: store, size: 30)
+                        }
+                    }
+                } header: {
+                    Text(L("Store Icons"))
+                } footer: {
+                    Text(L("Pick a picture for a store's icon in the Store list."))
+                }
+            }
             Section {
                 // Which Madeira is installed (BuildStamp), where a player looks for it and can copy it
                 // into a report (Apple rulebook 9.49).
@@ -2017,6 +2259,16 @@ struct NewLookSettingsList: View {
                     }
                 }
             }
+        }
+        .confirmationDialog(iconStore.map { String(format: L("%@ icon"), $0.name) } ?? "",
+                            isPresented: Binding(get: { iconStore != nil }, set: { if !$0 { iconStore = nil } }),
+                            titleVisibility: .visible) {
+            if let store = iconStore {
+                Button(L("Choose from Photos")) { storeIcons.target = store; storeIcons.photos = true }
+                Button(L("Choose from Files")) { storeIcons.target = store; storeIcons.files = true }
+                if storeIcons.has(store) { Button(L("Reset Icon"), role: .destructive) { storeIcons.reset(store) } }
+            }
+            Button(L("Cancel"), role: .cancel) {}
         }
         .task {
             memory = EntitlementStatus.check().increasedMemory
@@ -2584,11 +2836,52 @@ final class NewLookBackWatch: UIGestureRecognizer {
     }
 }
 
+/// (list-direct-install, Nov 25 2026) Install and Update in the Store list and Search open the
+/// store's own sheet right over that page. Before, they pushed the store's old page first and the
+/// sheet opened on it, so closing the sheet left you there (Cameron, 0.2.100 iPad: "when you click
+/// install or update, it takes you back to the old stores page"). Update on a Steam row starts the
+/// download straight away (StockStoreListPage.press).
+/// It also ends the sheet that came back after you closed it (same log: "layer sheet closed" then
+/// "layer sheet opened" 30-80 ms later, every time once an earlier Install had left a store page
+/// pushed in another tab). Likely cause, from the log and the code, not proven: each pushed Steam
+/// page took the one LibraryStoreSheets.steamGame request, so two pages each presented the sheet.
+/// Here no store page is pushed and no shared request is sent.
+/// env.MADEIRA_LIST_DIRECT_INSTALL = 0: as 0.2.100.
+enum StoreListDirect {
+    static let enabled = MadeiraConfig.flag("MADEIRA_LIST_DIRECT_INSTALL")
+}
+
+/// The store sheets of StoreListDirect, shown by the page that asked (Store list or Search). Each
+/// sheet is the same one the store's own page shows; Open waits for it to close, as there.
+struct NewLookStoreSheetHost: ViewModifier {
+    @Binding var game: NewLookSearch.StoreGame?
+    let open: (LibraryEntry) -> Void
+    func body(content: Content) -> some View {
+        content.sheet(item: $game) { game in sheet(game) }
+    }
+    private func opened(_ entry: LibraryEntry) {
+        // Let the sheet finish dismissing before presenting the details page.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { open(entry) }
+    }
+    @ViewBuilder private func sheet(_ game: NewLookSearch.StoreGame) -> some View {
+        switch game.store {
+        case .steam:
+            if let id = Int(game.key) { SteamGameSheet(appID: id, open: opened) }
+        case .epic: EpicGameSheet(appName: game.key, open: opened)
+        case .gog: GOGGameSheet(productID: game.key, open: opened)
+        case .itch:
+            if let id = Int(game.key) { ItchGameSheet(gameID: id, open: opened) }
+        case .ea: EAGameSheet(offerID: game.key, open: opened)
+        case .other: EmptyView()
+        }
+    }
+}
+
 /// (stock-apple-stage3) The Store tab's first page: Apple's large title "Store", the search
 /// field, a row of filters (All and each store, with its icon; Show installed), a sort menu, and
 /// one row per game with Install (the store's own sheet, as each store's page opens it: Install,
 /// DLC, language and the rest are all there) or Open (the game's page). Accounts, in the bar,
-/// pushes the stores' own pages (sign in and out, Workshop, Add a free Steam game, Add a game
+/// pushes the stores' own pages, unless env.MADEIRA_STORES_DESKTOP_BUTTON is on (then it is the Windows Desktop button) (sign in and out, Workshop, Add a free Steam game, Add a game
 /// file, the Windows desktop), so every store feature is still a tap away.
 /// env.MADEIRA_STORE_LIST = 0 (or env.MADEIRA_STOCK_APPLE_3 = 0): the store pages as the tab, as in 0.2.88.
 struct StockStoreListPage: View {
@@ -2596,6 +2889,18 @@ struct StockStoreListPage: View {
     let open: (LibraryEntry) -> Void
     let install: (NewLookSearch.StoreGame) -> Void
     let accounts: () -> Void
+    /// Opens the Windows desktop (installers and other Windows programs).
+    var desktop: () -> Void = {}
+    /// env.MADEIRA_STORES_DESKTOP_BUTTON = 0: the bar's top-right button is Accounts again (the stores' own pages
+    /// with sign-in, Workshop, Add a Free Game, Select), as in 0.2.180. On: it is the Windows Desktop button, and
+    /// Add a Free Game and Steam Workshop sit in a + menu. Sign-in is in Settings. Read once.
+    static let desktopButton = MadeiraConfig.flag("MADEIRA_STORES_DESKTOP_BUTTON")
+    @ObservedObject private var steam = SteamOwnedLibrary.shared
+    @State private var askingFree = false
+    @State private var freeText = ""
+    @State private var addingFree = false
+    @State private var freeResult: String?
+    @State private var showWorkshop = false
     @ObservedObject private var list = StockStoreList.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var text = ""
@@ -2663,6 +2968,10 @@ struct StockStoreListPage: View {
                         NewLookTypeRow(field: $field)
                         // Steam's list could not be fetched: said in place, with Try Again (as Search does).
                         if NewLookSearchSteamNotice.shows { NewLookSearchSteamNotice() }
+                        if Self.desktopButton, list.warning, !NewLookSearchSteamNotice.shows {
+                            Text(L("A store needs you to sign in or can't be reached. Sign in under Settings."))
+                                .font(.footnote).foregroundStyle(.orange)
+                        }
                         pills
                         // The order in words, so a controller's A on Sort shows what changed (review finding 5).
                         if !rows.isEmpty {
@@ -2708,17 +3017,56 @@ struct StockStoreListPage: View {
         .modifier(NewLookSearchFocus(field: $field))
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { sortMenu }
-            ToolbarItem(placement: .topBarTrailing) { accountsButton }
+            if Self.desktopButton {
+                if SteamOwnedLibrary.enabled && steam.signedIn {
+                    ToolbarItem(placement: .topBarTrailing) { addMenu }
+                }
+                ToolbarItem(placement: .topBarTrailing) { desktopButtonView }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) { accountsButton }
+            }
         }
+        // Add a Free Game (the Steam page's button, now in the + menu): Apple's form sheet, then Steam's answer.
+        .sheet(isPresented: $askingFree) {
+            FreeGameSheet(text: $freeText) { text in
+                guard !addingFree else { return }
+                askingFree = false
+                addingFree = true
+                Task { @MainActor in
+                    let answer = await steam.addFreeGame(text)
+                    // Let the sheet finish closing first: an alert shown while it dismisses is dropped.
+                    try? await Task.sleep(for: .milliseconds(500))
+                    freeResult = answer
+                    addingFree = false
+                }
+            }
+        }
+        .sheet(isPresented: $showWorkshop) { SteamWorkshopHub() }
+        .alert(L("Add a Free Game"), isPresented: Binding(get: { freeResult != nil }, set: { if !$0 { freeResult = nil } })) {
+            Button(L("OK"), role: .cancel) { freeResult = nil }
+        } message: { Text(freeResult ?? "") }
         // The stores read their lists when the tab shows and when Madeira comes back.
         .onAppear { NewLookLibraryPage.load() }
         .onChange(of: scenePhase) { _, phase in if phase == .active { NewLookLibraryPage.load() } }
     }
 
     /// Install (a game not installed): the store's own sheet; Open (installed): its page.
+    /// (list-direct-install) Update on a Steam row starts the download right here; the sheet opens
+    /// only when it could not start (signed out, a file operation running...), to say why.
     private func press(_ row: StockStoreList.Row) {
         if let ready = row.ready {
             open(ready.entry)
+        } else if StoreListDirect.enabled, row.store == .steam, row.partial, !row.downloading, let id = Int(row.key),
+                  SteamOwnedLibrary.enabled, SteamOwnedLibrary.shared.signedIn {
+            let steam = SteamOwnedLibrary.shared
+            steam.error = nil
+            steam.install(id)
+            if steam.downloads[id] != nil {
+                LogStore.shared.log("[list-direct-install] store list: update started for \(row.id)")
+            } else {
+                LogStore.shared.log("[list-direct-install] store list: update did not start for \(row.id): \(steam.error ?? "no reason"); sheet")
+                install(row.storeGame)
+            }
         } else if row.store != .other {
             LogStore.shared.log("[stock-apple-3] store list: install sheet for \(row.id)")
             install(row.storeGame)
@@ -2734,7 +3082,8 @@ struct StockStoreListPage: View {
                 ContentUnavailableView {
                     Label(L("No games yet"), systemImage: "bag")
                 } description: {
-                    Text(L("Sign in to a store in Accounts to see your games."))
+                    Text(Self.desktopButton ? L("Sign in to a store in Settings to see your games.")
+                                            : L("Sign in to a store in Accounts to see your games."))
                 }
             } else {
                 Text(showInstalled ? L("No games here.") : L("Every game here is installed. Turn on Show installed to see them."))
@@ -2798,6 +3147,26 @@ struct StockStoreListPage: View {
         }
         .accessibilityValue(sort.name)
         .padItem("sl-sort", capsule: true) { sortRaw = padNext(Sort.allCases, after: sort).rawValue }
+    }
+
+    /// Steam only: Add a Free Game and the Workshop (they used to sit on the Steam page).
+    private var addMenu: some View {
+        Menu {
+            Button { freeText = ""; askingFree = true } label: { Label(L("Add a Free Game"), systemImage: "plus") }
+                .disabled(addingFree)
+            if SteamOwnedLibrary.workshopEnabled {
+                Button { showWorkshop = true } label: { Label(L("Steam Workshop"), systemImage: "square.stack.3d.up") }
+            }
+        } label: {
+            Label(L("Add"), systemImage: "plus")
+        }
+        .padItem("sl-add", capsule: true) { freeText = ""; askingFree = true }
+    }
+
+    /// The Windows desktop: installers and other Windows programs (it was a row on the Accounts page).
+    private var desktopButtonView: some View {
+        Button(action: desktop) { Label(L("Windows Desktop"), systemImage: "desktopcomputer") }
+            .padItem("sl-desktop", capsule: true, press: desktop)
     }
 
     /// The stores' own pages, with a warning mark while one is signed out or can't be reached.

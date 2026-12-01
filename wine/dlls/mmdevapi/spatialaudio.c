@@ -417,6 +417,10 @@ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderS
             return hr;
         }
 
+        /* The static objects are added into this buffer, and GetBuffer hands it
+         * over with whatever it held before: start it silent. */
+        memset(This->buf, 0, This->update_frames * This->stream_fmtex.Format.nBlockAlign);
+
         LIST_FOR_EACH_ENTRY(object, &This->objects, SpatialAudioObjectImpl, entry){
             memset(object->buf, 0, This->update_frames * This->sa_client->object_fmtex.Format.nBlockAlign);
         }

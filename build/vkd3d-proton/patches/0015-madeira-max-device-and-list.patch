@@ -5,18 +5,51 @@ Madeira, 2026-11-27. LGPL-2.1-or-later like vkd3d-proton.
 Madeira's D3D12 answers QueryInterface for ID3D12Device1-8 and ID3D12GraphicsCommandList1-8;
 vkd3d-proton 2.14.1 goes to ID3D12Device12 and GraphicsCommandList9. PRAGMATA asks for
 ID3D12Device9 on Madeira's D3D12 and is refused; here it gets it and creates its queues
-with CreateCommandQueue1. With every CheckFeatureSupport answer (0008-0010) and every
-resource creation (0011) identical to Madeira's D3D12, the game still crashes on a table
+with CreateCommandQueue1. With every CheckFeatureSupport answer (0011-0013) and every
+resource creation (0014) identical to Madeira's D3D12, the game still crashes on a table
 it never fills, so the interface level is the next difference.
 MADEIRA_VKD3D_MAX_DEVICE = N refuses ID3D12Device(N+1) and up; MADEIRA_VKD3D_MAX_LIST = N
 refuses ID3D12GraphicsCommandList(N+1) and up (E_NOINTERFACE, one INFO line each, 64 at
 most). Off unless set.
-
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c6f6ee8..f70de79 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -6535,6 +6535,12 @@ extern ULONG STDMETHODCALLTYPE d3d12_command_list_vkd3d_ext_AddRef(d3d12_command
+ HRESULT STDMETHODCALLTYPE d3d12_command_list_QueryInterface(d3d12_command_list_iface *iface,
+         REFIID iid, void **object)
+ {
++    static const GUID * const madeira_list_iids[] =
++    {
++        &IID_ID3D12GraphicsCommandList1, &IID_ID3D12GraphicsCommandList2, &IID_ID3D12GraphicsCommandList3,
++        &IID_ID3D12GraphicsCommandList4, &IID_ID3D12GraphicsCommandList5, &IID_ID3D12GraphicsCommandList6,
++        &IID_ID3D12GraphicsCommandList7, &IID_ID3D12GraphicsCommandList8, &IID_ID3D12GraphicsCommandList9,
++    };
+     struct d3d12_command_list *command_list = impl_from_ID3D12GraphicsCommandList(iface);
+ 
+     TRACE("iface %p, iid %s, object %p.\n", iface, debugstr_guid(iid), object);
+@@ -6542,6 +6548,14 @@ HRESULT STDMETHODCALLTYPE d3d12_command_list_QueryInterface(d3d12_command_list_i
+     if (!object)
+         return E_POINTER;
+ 
++    /* Madeira: MADEIRA_VKD3D_MAX_LIST, see madeira_qi_refused in device.c. */
++    if (madeira_qi_refused("MADEIRA_VKD3D_MAX_LIST", "ID3D12GraphicsCommandList", iid,
++            madeira_list_iids, ARRAY_SIZE(madeira_list_iids)))
++    {
++        *object = NULL;
++        return E_NOINTERFACE;
++    }
++
+     if (IsEqualGUID(iid, &IID_ID3D12GraphicsCommandList)
+             || IsEqualGUID(iid, &IID_ID3D12GraphicsCommandList1)
+             || IsEqualGUID(iid, &IID_ID3D12GraphicsCommandList2)
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 69d40a0..1746a67 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -3583,6 +3583,51 @@
- extern ULONG STDMETHODCALLTYPE d3d12_dxvk_interop_device_AddRef(d3d12_dxvk_interop_device_iface *iface);
+@@ -3748,6 +3748,51 @@ extern ULONG STDMETHODCALLTYPE d3d12_dxvk_interop_device_AddRef(d3d12_dxvk_inter
  extern ULONG STDMETHODCALLTYPE d3d12_low_latency_device_AddRef(ID3DLowLatencyDevice *iface);
+ extern ULONG STDMETHODCALLTYPE d3d12_amd_ext_anti_lag_AddRef(IAmdExtAntiLagApi *iface);
  
 +/* Madeira: Madeira's D3D12 answers QueryInterface for ID3D12Device1-8 and
 + * ID3D12GraphicsCommandList1-8 only; vkd3d-proton 2.14.1 goes to Device12 and
@@ -66,7 +99,7 @@ most). Off unless set.
  HRESULT STDMETHODCALLTYPE d3d12_device_QueryInterface(d3d12_device_iface *iface,
          REFIID riid, void **object)
  {
-@@ -3593,6 +3638,13 @@
+@@ -3758,6 +3803,13 @@ HRESULT STDMETHODCALLTYPE d3d12_device_QueryInterface(d3d12_device_iface *iface,
      if (!object)
          return E_POINTER;
  
@@ -80,39 +113,11 @@ most). Off unless set.
      if (IsEqualGUID(riid, &IID_ID3D12Device)
              || IsEqualGUID(riid, &IID_ID3D12Device1)
              || IsEqualGUID(riid, &IID_ID3D12Device2)
---- a/libs/vkd3d/command.c
-+++ b/libs/vkd3d/command.c
-@@ -5074,6 +5074,12 @@
- HRESULT STDMETHODCALLTYPE d3d12_command_list_QueryInterface(d3d12_command_list_iface *iface,
-         REFIID iid, void **object)
- {
-+    static const GUID * const madeira_list_iids[] =
-+    {
-+        &IID_ID3D12GraphicsCommandList1, &IID_ID3D12GraphicsCommandList2, &IID_ID3D12GraphicsCommandList3,
-+        &IID_ID3D12GraphicsCommandList4, &IID_ID3D12GraphicsCommandList5, &IID_ID3D12GraphicsCommandList6,
-+        &IID_ID3D12GraphicsCommandList7, &IID_ID3D12GraphicsCommandList8, &IID_ID3D12GraphicsCommandList9,
-+    };
-     struct d3d12_command_list *command_list = impl_from_ID3D12GraphicsCommandList(iface);
- 
-     TRACE("iface %p, iid %s, object %p.\n", iface, debugstr_guid(iid), object);
-@@ -5081,6 +5087,14 @@
-     if (!object)
-         return E_POINTER;
- 
-+    /* Madeira: MADEIRA_VKD3D_MAX_LIST, see madeira_qi_refused in device.c. */
-+    if (madeira_qi_refused("MADEIRA_VKD3D_MAX_LIST", "ID3D12GraphicsCommandList", iid,
-+            madeira_list_iids, ARRAY_SIZE(madeira_list_iids)))
-+    {
-+        *object = NULL;
-+        return E_NOINTERFACE;
-+    }
-+
-     if (IsEqualGUID(iid, &IID_ID3D12GraphicsCommandList)
-             || IsEqualGUID(iid, &IID_ID3D12GraphicsCommandList1)
-             || IsEqualGUID(iid, &IID_ID3D12GraphicsCommandList2)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 3586901..e211e8e 100644
 --- a/libs/vkd3d/vkd3d_private.h
 +++ b/libs/vkd3d/vkd3d_private.h
-@@ -927,6 +927,8 @@
+@@ -1061,6 +1061,8 @@ struct d3d12_heap
      struct d3d_destruction_notifier destruction_notifier;
  };
  

@@ -113,7 +113,7 @@ enum RemoteRecs {
             r.avx = base.avx; r.nvidia = base.nvidia; r.olderNvidia = base.olderNvidia; r.wineVCRT = base.wineVCRT
             r.fastSync = base.fastSync; r.semaphoreFastPath = base.semaphoreFastPath; r.fpsMode = base.fpsMode
             r.resolution = base.resolution; r.display = base.display; r.launchMode = base.launchMode
-            r.startServices = base.startServices; r.smallRAMConfig = base.smallRAMConfig
+            r.startServices = base.startServices; r.steamDirectProgram = base.steamDirectProgram; r.smallRAMConfig = base.smallRAMConfig
         }
         if let v = e.avx { r.avx = v }
         if let v = e.nvidia { r.nvidia = v }

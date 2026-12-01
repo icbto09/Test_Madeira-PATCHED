@@ -5688,19 +5688,25 @@ static void log_no_compatible_call(struct hlsl_ctx *ctx, const char *name,
         const struct parse_initializer *args, const struct vkd3d_shader_location *loc)
 {
     static char logged_names[32][64];
-    static unsigned int logged_count;
+    static uint32_t volatile logged_count;
     const struct hlsl_ir_function_decl *decl;
     struct vkd3d_string_buffer *string;
     const struct hlsl_ir_function *func;
     struct rb_entry *entry;
-    unsigned int i, n = 0;
+    unsigned int i, n = 0, count, slot;
 
-    for (i = 0; i < logged_count; ++i)
+    /* Madeira ml-erE363: compiles can fail on several threads at once, so take
+     * the slot with an atomic increment and never index past the table. */
+    count = min(logged_count, ARRAY_SIZE(logged_names));
+    for (i = 0; i < count; ++i)
         if (!strncmp(logged_names[i], name, sizeof(logged_names[i]) - 1))
             return;
-    if (logged_count >= ARRAY_SIZE(logged_names))
+    if (count >= ARRAY_SIZE(logged_names))
         return;
-    snprintf(logged_names[logged_count++], sizeof(logged_names[0]), "%s", name);
+    slot = vkd3d_atomic_increment_u32(&logged_count) - 1;
+    if (slot >= ARRAY_SIZE(logged_names))
+        return;
+    snprintf(logged_names[slot], sizeof(logged_names[0]), "%s", name);
 
     ERR("[hlsl-no-compatible] call %s(%u args) at %s:%u:%u\n", name, args->args_count,
             loc->source_name ? loc->source_name : "?", loc->line, loc->column);

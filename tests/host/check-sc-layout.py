@@ -131,7 +131,7 @@ assert 'ios_sc_grant_has( peb, IOS_SC2_E ),\n                              ios_s
        'ios_sc_grant_has( peb, IOS_SC_K_CAGE ) );' in route, 'Oilpan needs both PartitionAlloc blocks, not the cage'
 
 free = function(native, 'NTSTATUS WINAPI NtFreeVirtualMemory(')
-assert 'if (ios_sc_grant_release( base, &served, &sc_rehold ))' in free
+assert 'if (ios_sc_grant_release( base, &served, &sc_rehold, &real ))' in free
 assert free.index('ios_sc_grant_release(') < free.index('server_enter_uninterrupted_section( &virtual_mutex')
 assert free.index('server_leave_uninterrupted_section') < free.index('ios_sc_rehold( sc_rehold )')
 

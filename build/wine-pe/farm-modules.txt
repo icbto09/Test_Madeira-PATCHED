@@ -19,3 +19,5 @@ sapi msttsengine
 msmpeg2vdec msauddecmft
 # hoi4-comctl-v6-x64: Common-Controls 6.0 for 64-bit processes (WineProcessBridge.m seeds winsxs\arm64_... from it)
 comctl32_v6
+# bg3-wkscli-srvcli-pe: netapi32 forwards NetGetJoinInformation to wkscli (BG3: dll-missing wkscli.dll)
+wkscli srvcli

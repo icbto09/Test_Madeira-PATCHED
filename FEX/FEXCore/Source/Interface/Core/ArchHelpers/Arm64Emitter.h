@@ -32,6 +32,15 @@ namespace FEXCore::CPU {
 // Contains the address to the currently available CPU state
 constexpr auto STATE = ARMEmitter::XReg::x28;
 
+// MADEIRA [l1-null-guard] rev=l1-null-guard-3. Ported from MetalSharp-Wine FEX patch 0050 (Avery Felts,
+// https://github.com/aaf2tbz, MIT, MetalSharp-Wine PR #147). An empty L1 entry is {host 0, guest 0} and matches a
+// guest RIP of 0, so a guest call through a null pointer branched natively to host address 0 and the guest's handler
+// got FEX's registers. With this on (default), a match whose host code is 0 goes to the dispatcher, which compiles
+// RIP 0 and raises the fault with the guest's own state. Read once, at emit time. Off: MADEIRA_FEX_L1_NULL_GUARD=0.
+bool IosL1NullGuardEnabled();
+// MADEIRA [tf-syscall-l1]: honour TF before the post-syscall L1 probe (upstream FEX 26d8ec55fc). Off: MADEIRA_FEX_TF_SYSCALL_L1=0.
+bool IosTfSyscallL1Enabled();
+
 #ifndef ARCHITECTURE_arm64ec
 // GPR temporaries. Only x3 can be used across spill boundaries
 // so if these ever need to change, be very careful about that.

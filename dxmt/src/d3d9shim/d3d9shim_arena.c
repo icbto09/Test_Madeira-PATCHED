@@ -70,8 +70,7 @@ static size_t              arena_high_water;
 static void
 arena_lock(void)
 {
-    if (InterlockedCompareExchange(&arena_ready, 1, 0) == 0)
-        InitializeCriticalSection(&arena_cs);
+    d3d9shim_cs_once(&arena_cs, &arena_ready); /* ml-erE211 */
     EnterCriticalSection(&arena_cs);
 }
 

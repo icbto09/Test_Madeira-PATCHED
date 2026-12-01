@@ -74,6 +74,7 @@ extern "C" int ios_va_log_len;
 
 extern "C" uint32_t FEX_MadeiraSectionViews; // madeira [section-views], Core.cpp
 extern "C" uint32_t FEX_MadeiraJitInvalCheck; // madeira [jit-inval], Core.cpp
+extern "C" uint32_t FEX_MadeiraSmcBlock; // madeira [smc-block], Core.cpp
 #ifdef FEX_IOS_HOST
 /* iOS JIT-pool alias resolution. Implemented in IosJitAlias.cpp (separate
  * TU because ARM64EC class-method access to the static table directly from
@@ -128,6 +129,8 @@ extern "C" volatile int IosFfsBypassEnable;
  * ExitFunctionEC by keeping IosAliasJitSpan zero. Same namespace-scope reason
  * as IosFfsBypassEnable above. */
 extern "C" volatile int IosEcPoolFastOut;
+extern "C" volatile int IosAliasCap;  // fo4-alias-table-1024
+extern "C" volatile int IosMonoTebTsd; // ml-erE011, IosJitAlias.cpp
 
 /* Raw TSD byte offset (from TPIDRRO_EL0 & ~7) of the slot holding the TEB.
  * Discovered and published by wine's ntdll-unix; imported in ProcessInit.
@@ -619,12 +622,83 @@ struct alignas(16) KiUserExceptionDispatcherStackLayout {
   uint64_t Redzone[2];
 };
 
-static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, bool IsJIT) {
+#ifdef FEX_IOS_HOST
+/* madeira [sigbus-diag] rev=sigbus-diag-1 (env MADEIRA_SIGBUS_DIAG = 0 turns it off). LOG ONLY, no behaviour change.
+ * FEXCore's HandleUnalignedAccess declines some instructions and logs only "Unhandled JIT SIGBUS: PC .. Instruction ..";
+ * the Requiem logs (Nov 25 2026) end that way on 0xad3948c0 (STP q0,q18,[x6,#-224]) with no fault address, so nobody can
+ * tell an alignment fault from a protection fault or a store that crosses into an unmapped page. When it declines, log
+ * the instruction and its neighbours, the effective address worked out from the registers (pairs; for other forms the
+ * base register), its alignment, whether it crosses a 64 byte line or a 16 KB host page, and Windows' view of the page(s).
+ * The first 32 declines, then every 1000th. Uses the registers in the context, never the faulting memory. */
+uint32_t IosSigbusDiag = 1; /* uint32_t, not bool: see IosFfsPeekFixup */
+static std::atomic<uint32_t> IosSigbusDiagCount[2] {0, 0}; /* [0] = the SIGBUS path, [1] = the SMC path (declines there are routine) */
+
+static void IosLogDeclinedUnaligned(const ARM64_NT_CONTEXT& Context, bool IsJIT, bool FromSmc, uint64_t FaultAddress) {
+  const uint32_t N = IosSigbusDiagCount[FromSmc ? 1 : 0].fetch_add(1, std::memory_order_relaxed) + 1;
+  if (!(N <= 32 || (N % 1000) == 0)) {
+    return;
+  }
+  const uint64_t Pc = Context.Pc;
+  if (!IsJIT) {
+    LogMan::Msg::EFmt("[sigbus-diag] rev=sigbus-diag-1 {} #{} declined pc={:X} fault={:X}: not in a code buffer, instruction not read", FromSmc ? "smc" : "sigbus", N, Pc, FaultAddress);
+    return;
+  }
+  const uint32_t* P = reinterpret_cast<const uint32_t*>(Pc);
+  const uint32_t Insn = P[0];
+  /* neighbours only inside the same 4 KB page as the pc, so reading them cannot fault */
+  const bool HavePrev = (Pc & 0xfff) >= 4, HaveNext = (Pc & 0xfff) <= 0xff8;
+  const uint32_t Prev = HavePrev ? P[-1] : 0, Next = HaveNext ? P[1] : 0;
+  const uint32_t Rn = (Insn >> 5) & 0x1f;
+  const uint64_t Base = Rn == 31 ? Context.Sp : Context.X[Rn];
+  /* LDP/STP (GPR and SIMD&FP): bits 29:27 = 101, bit 25 = 0 */
+  const bool Pair = (Insn & 0x3A000000) == 0x28000000;
+  uint64_t Ea = Base, Size = 0;
+  const char* Kind = "other";
+  if (Pair) {
+    const uint32_t V = (Insn >> 26) & 1, Opc = Insn >> 30, Mode = (Insn >> 23) & 3;
+    const uint64_t Scale = V ? (4u << Opc) : (Opc == 2 ? 8u : 4u);
+    int64_t Imm7 = (Insn >> 15) & 0x7f;
+    if (Imm7 & 0x40) {
+      Imm7 -= 0x80;
+    }
+    Ea = Mode == 1 ? Base : Base + static_cast<uint64_t>(Imm7 * static_cast<int64_t>(Scale));
+    Size = Scale * 2;
+    Kind = ((Insn >> 22) & 1) ? "load-pair" : "store-pair";
+  }
+  const uint64_t Span = Size ? Size : 1;
+  MEMORY_BASIC_INFORMATION Mbi {}, Mbi2 {};
+  const bool Q1 = NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Ea), MemoryBasicInformation, &Mbi, sizeof(Mbi), nullptr) == 0;
+  const uint64_t Last = Ea + Span - 1;
+  const bool Second = (Last >> 12) != (Ea >> 12);
+  /* ml-erE389: the fault address itself (ExceptionInformation[1]; the SMC path's FaultAddress), and its page */
+  MEMORY_BASIC_INFORMATION Mbf {};
+  const bool Qf = FaultAddress && NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(FaultAddress), MemoryBasicInformation, &Mbf,
+                                                       sizeof(Mbf), nullptr) == 0;
+  const bool Q2 = Second && NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Last), MemoryBasicInformation, &Mbi2, sizeof(Mbi2), nullptr) == 0;
+  LogMan::Msg::EFmt("[sigbus-diag] rev=sigbus-diag-1 {} #{} declined pc={:X} insn={:08X} prev={:08X}{} next={:08X}{} kind={} Rn={}{} base={:X} "
+                    "ea={:X}{} size={} align16={} crosses64={} crosses16K={} page1[{}]=state {:X} prot {:X} type {:X} base {:X} "
+                    "page2[{}]=state {:X} prot {:X} type {:X} fault={:X}{} fault-page[{}]=state {:X} prot {:X} type {:X}",
+                    FromSmc ? "smc" : "sigbus", N, Pc, Insn, Prev, HavePrev ? "" : "(n/a)", Next, HaveNext ? "" : "(n/a)", Kind, Rn == 31 ? "sp" : "x", Rn == 31 ? 0u : Rn,
+                    Base, Ea, Pair ? "" : "(=base, not decoded)", Size, Ea & 15, Size && ((Ea & 63) + Size > 64), Size && ((Ea & 0x3fff) + Size > 0x4000),
+                    Q1 ? "ok" : "query failed", Q1 ? Mbi.State : 0, Q1 ? Mbi.Protect : 0, Q1 ? Mbi.Type : 0,
+                    Q1 ? reinterpret_cast<uint64_t>(Mbi.AllocationBase) : 0, Second ? (Q2 ? "ok" : "query failed") : "same page",
+                    Q2 ? Mbi2.State : 0, Q2 ? Mbi2.Protect : 0, Q2 ? Mbi2.Type : 0, FaultAddress, FaultAddress ? "" : "(not given)",
+                    Qf ? "ok" : (FaultAddress ? "query failed" : "n/a"), Qf ? Mbf.State : 0, Qf ? Mbf.Protect : 0, Qf ? Mbf.Type : 0);
+}
+#endif
+
+static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, bool IsJIT, bool FromSmc = false,
+                                  uint64_t FaultAddress = 0) {
   auto Thread = CPUArea.ThreadState();
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
   const auto Result =
     FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context.Pc, &Context.X0, IsJIT);
   Context.Pc += Result.value_or(0);
+#ifdef FEX_IOS_HOST
+  if (!Result.has_value() && IosSigbusDiag) {
+    IosLogDeclinedUnaligned(Context, IsJIT, FromSmc, FaultAddress);   /* Pc is unchanged when the handler declines */
+  }
+#endif
   return Result.has_value();
 }
 
@@ -1437,10 +1511,10 @@ public:
         int AliasCount = 0, AliasLive = 0;
         uint64_t AliasRefused = 0, AliasLastRefused = 0, JitLow = 0, JitHigh = 0;
         IosJitAliasStats(&AliasCount, &AliasLive, &AliasRefused, &AliasLastRefused, &JitLow, &JitHigh);
-        LogMan::Msg::EFmt("[iOS-xquery] MISS tracker={} addr={:#x} rev={:#x} alias-table={}/256 live={} refused={} "
+        LogMan::Msg::EFmt("[iOS-xquery] MISS tracker={} addr={:#x} rev={:#x} alias-table={}/{} live={} refused={} "
                           "last-refused-jit={:#x} jit-bounds=[{:#x},{:#x}) probe=fo4-alias-miss-probe",
                           static_cast<void*>(&*InvalidationTracker), Address, IosJitReverseTranslate(Address),
-                          AliasCount, AliasLive, AliasRefused, AliasLastRefused, JitLow, JitHigh);
+                          AliasCount, static_cast<int>(IosAliasCap), AliasLive, AliasRefused, AliasLastRefused, JitLow, JitHigh);
       }
     }
 #endif
@@ -1552,6 +1626,48 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
 namespace FEXCore::DualMap {
 int64_t WriteOffset = 0;
 } // namespace FEXCore::DualMap
+#endif
+
+#ifdef FEX_IOS_HOST
+/* madeira [smc-simd-decline] rev=ml-erE389 (env MADEIRA_FEX_SMC_SIMD_DECLINE = 0 turns it off).
+ * On the iOS SMC path (ml657 below) every store that the fast path above does not know goes to FEXCore's
+ * HandleUnalignedAccess. For plain FP/SIMD stores (STR Q/D/S/H/B with an unsigned offset, STUR Q, and the
+ * pre/post-index SIMD forms) no handler family in Arm64.cpp can match: LDSTREGISTER_MASK/STR_INST need bits
+ * 24 = 0 and 11:10 = 10, LDSTUNSCALED_MASK/STUR_INST need 24 = 0, 11:10 = 00 and opc<1> = 0, LDSTP_MASK needs
+ * 29:27 = 101. So it always declines (Pc unchanged) and prints "Unhandled JIT SIGBUS: PC .. Instruction .."
+ * for a write the SMC code has already handled. tModLoader run 5 (Nov 28): 893 such lines on 0x3d800001
+ * (STR Q1,[X0]) and 0x3c9c00c1 (STUR Q1,[X6,#-64]) next to 8,277,000 handled SMC writes, read as bus errors.
+ * Decide these encodings here with the same result (claimed, Pc unchanged) and log them as what they are, with
+ * the fault address and its page state. A STUR B/H/S/D (opc<1> = 0) is left alone: STUR_INST ignores bit 26, so
+ * FEXCore can match it and may return -4 after a DMB. */
+static bool IosSmcSimdDecline = true;
+static std::atomic<uint64_t> IosSmcSimdDeclineCount {0};
+
+static bool IosSmcSimdStoreDecline(const ARM64_NT_CONTEXT& Context, uint64_t FaultAddress) {
+  if (!IosSmcSimdDecline) {
+    return false;
+  }
+  const auto* Pc = reinterpret_cast<const uint32_t*>(Context.Pc);
+  const uint32_t Instr = __atomic_load_n(&Pc[0], __ATOMIC_ACQUIRE);
+  const bool StrUimm = (Instr & 0x3F40'0000) == 0x3D00'0000;    // STR (SIMD&FP, unsigned offset), any width
+  const bool SturQ = (Instr & 0x3FE0'0C00) == 0x3C80'0000;      // STUR Qt, [Xn, #imm9]
+  const bool PrePost = (Instr & 0x3F60'0400) == 0x3C00'0400;    // STR (SIMD&FP, pre/post-index), any width
+  if (!StrUimm && !SturQ && !PrePost) {
+    return false;
+  }
+  const uint64_t N = IosSmcSimdDeclineCount.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (N <= 16 || (N % 100000) == 0) {
+    MEMORY_BASIC_INFORMATION Mbi {};
+    const bool Q = NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(FaultAddress), MemoryBasicInformation, &Mbi,
+                                        sizeof(Mbi), nullptr) == 0;
+    LogMan::Msg::EFmt("[smc-simd] rev=ml-erE389 #{} SIMD store to a code-tracked page, SMC handled, retried as before "
+                      "(not a bus error) pc={:X} insn={:08X} form={} fault={:X} page[{}] state {:X} prot {:X} type {:X} base {:X}",
+                      N, Context.Pc, Instr, StrUimm ? "str-uimm" : SturQ ? "stur-q" : "pre/post", FaultAddress,
+                      Q ? "ok" : "query failed", Q ? Mbi.State : 0, Q ? Mbi.Protect : 0, Q ? Mbi.Type : 0,
+                      Q ? reinterpret_cast<uint64_t>(Mbi.AllocationBase) : 0);
+  }
+  return true;
+}
 #endif
 
 #ifdef FEX_IOS_HOST
@@ -1682,7 +1798,12 @@ NTSTATUS ProcessInit() {
   {
     const char* CmOpt = getenv("MADEIRA_EC_CRASHMAILER_DUMP");
     const char* RingOpt = getenv("MADEIRA_BLOCK_RING");
-    FEXCore::Core::IosBlockRingForce = _stricmp(HistoryName.c_str(), "Overwatch.exe") == 0 && !(CmOpt && CmOpt[0] == '0') &&
+    /* madeira [halo-mcc-exit-ring] rev=halo-mcc-exit-ring-1 LOG ONLY: Halo MCC's MCC-Win64-Shipping.exe quits itself with
+     * exit code 1 before drawing a frame (0.2.101 iPad). Give it the same block ring, so the exit probe can show the last
+     * blocks before the exit. Off: env.MADEIRA_HALO_EXIT_RING = 0 (or MADEIRA_BLOCK_RING = 0 / MADEIRA_EC_CRASHMAILER_DUMP = 0). */
+    const char* HaloOpt = getenv("MADEIRA_HALO_EXIT_RING");
+    const bool HaloRing = _stricmp(HistoryName.c_str(), "MCC-Win64-Shipping.exe") == 0 && !(HaloOpt && HaloOpt[0] == '0' && HaloOpt[1] == '\0');
+    FEXCore::Core::IosBlockRingForce = (_stricmp(HistoryName.c_str(), "Overwatch.exe") == 0 || HaloRing) && !(CmOpt && CmOpt[0] == '0') &&
                                        !(RingOpt && RingOpt[0] == '0');
     if (FEXCore::Core::IosBlockRingForce) {
       LogMan::Msg::IFmt("[crashmailer-dump] rev=crashmailer-dump-1 fex: block ring on for {} (MADEIRA_BLOCK_RING=0 turns it off)",
@@ -1775,6 +1896,14 @@ NTSTATUS ProcessInit() {
     if (PoolOut && PoolOut[0] == '0') {
       IosEcPoolFastOut = 0;
     }
+    /* fo4-alias-table-1024: MADEIRA_ALIAS_TABLE_MAX=<n> caps the alias table (default 1024,
+     * =256 restores the old size). Clamped to 1..1024; set before the first registration. */
+    if (const char* AliasMax = getenv("MADEIRA_ALIAS_TABLE_MAX")) {
+      const int N = atoi(AliasMax);
+      if (N >= 1 && N <= 1024) {
+        IosAliasCap = N;
+      }
+    }
     const char* PfAf = getenv("MADEIRA_EC_PFAF_KEEP"); // madeira [pfaf-keep]
     if (PfAf && PfAf[0] == '0') {
       Exception::IosPfAfKeep = 0;
@@ -1796,12 +1925,23 @@ NTSTATUS ProcessInit() {
     const char* JitInval = getenv("MADEIRA_EC_JIT_INVAL"); // madeira [jit-inval]
     FEX_MadeiraJitInvalCheck = (JitInval && JitInval[0] == '0') ? 0 : 1;
     LogMan::Msg::EFmt("[jit-inval] rev=jit-inval-2 xtajit64 {}", FEX_MadeiraJitInvalCheck ? "on" : "off (MADEIRA_EC_JIT_INVAL=0)");
+    const char* SmcBlock = getenv("MADEIRA_EC_SMC_BLOCK"); // madeira [smc-block], default OFF
+    FEX_MadeiraSmcBlock = (SmcBlock && SmcBlock[0] == '1') ? 1 : 0;
+    LogMan::Msg::EFmt("[smc-block] rev=smc-block-2 xtajit64 {}", FEX_MadeiraSmcBlock ? "on (MADEIRA_EC_SMC_BLOCK=1)" : "off");
     LogMan::Msg::EFmt("[section-views] rev=section-views-1 xtajit64 {}", FEX_MadeiraSectionViews ? "on" : "off (MADEIRA_EC_SECTION_VIEWS=0)");
     const char* X87Ctx = getenv("MADEIRA_EC_X87_CTX"); // madeira [x87-ctx]
     if (X87Ctx && X87Ctx[0] == '0') {
       IosX87Ctx = 0;
     }
     LogMan::Msg::EFmt("[x87-ctx] rev=x87-ctx-1 {}", IosX87Ctx ? "on" : "off (MADEIRA_EC_X87_CTX=0)");
+    /* ml-erE011: Mono bridge TEB read. "0" = old x18 read, "1" or unset = TSD slot. */
+    const char* MonoTeb = getenv("MADEIRA_EC_MONO_TEB_TSD");
+    if (MonoTeb && strcmp(MonoTeb, "0") == 0) {
+      IosMonoTebTsd = 0;
+    } else if (MonoTeb && strcmp(MonoTeb, "1") == 0) {
+      IosMonoTebTsd = 1;
+    }
+    LogMan::Msg::EFmt("[mono-teb] ml-erE011 xtajit64 {}", IosMonoTebTsd ? "tsd" : "x18 (MADEIRA_EC_MONO_TEB_TSD=0)");
     LogMan::Msg::EFmt("[build-id] Module.S iOS paths present (stamp {}) -- alias xlate and sweep "
                       "gate are compiled in; ExitToX64 FFS bypass {}; EC in-pool fast-out {}",
                       IosEcAsmIosBuilt, IosFfsBypassEnable ? "ENABLED" : "disabled by MADEIRA_EC_FFS_BYPASS=0",
@@ -1977,6 +2117,14 @@ NTSTATUS ProcessInit() {
     const char* SmcFastOpt = getenv("MADEIRA_FEX_SMC_FASTPATH");
     IosSmcFastPath = !(SmcFastOpt && strcmp(SmcFastOpt, "0") == 0);
     LogMan::Msg::IFmt("FEX: smc-store-fastpath-v1 madeira-bcd enabled={}", IosSmcFastPath);
+    /* madeira [smc-simd-decline] ml-erE389: MADEIRA_FEX_SMC_SIMD_DECLINE=0 sends SIMD stores to HandleUnalignedAccess again. */
+    const char* SmcSimdOpt = getenv("MADEIRA_FEX_SMC_SIMD_DECLINE");
+    IosSmcSimdDecline = !(SmcSimdOpt && strcmp(SmcSimdOpt, "0") == 0);
+    LogMan::Msg::IFmt("FEX: smc-simd-decline rev=ml-erE389 enabled={}", IosSmcSimdDecline);
+    /* madeira [sigbus-diag] rev=sigbus-diag-1: MADEIRA_SIGBUS_DIAG=0 turns the declined-SIGBUS log off. */
+    const char* SigbusDiagOpt = getenv("MADEIRA_SIGBUS_DIAG");
+    Exception::IosSigbusDiag = !(SigbusDiagOpt && strcmp(SigbusDiagOpt, "0") == 0);
+    LogMan::Msg::IFmt("FEX: sigbus-diag rev=sigbus-diag-1 madeira {}", Exception::IosSigbusDiag ? "on" : "off (MADEIRA_SIGBUS_DIAG=0)");
   }
 #endif
   InvalidationTracker.emplace(*CTX, Threads);
@@ -2331,9 +2479,11 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
                               "store (fault {:X}); preserved PC[-1]={:08X} PC[+1]={:08X}; retrying at the same pc",
                               ++Ml1018Count, Ml1018Insn, SmcPc, FaultAddress, Ml1018Pc[-1], Ml1018Pc[1]);
           }
+        } else if (IosSmcSimdStoreDecline(*NativeContext, FaultAddress)) {
+          /* madeira [smc-simd-decline] ml-erE389: FEXCore would decline it; claimed with Pc unchanged, as before */
         } else if (IosSmcStoreFastPath(Thread, *NativeContext)) {
           /* madeira-bcd: smc-store-fastpath v1: decided without the backpatch lock */
-        } else if (Exception::HandleUnalignedAccess(CPUArea, *NativeContext, CTX->IsAddressInCodeBuffer(Thread, SmcPc))) {
+        } else if (Exception::HandleUnalignedAccess(CPUArea, *NativeContext, CTX->IsAddressInCodeBuffer(Thread, SmcPc), true, FaultAddress)) {
           static unsigned SmcAtomicCount;
           if (SmcAtomicCount < 16) {
             LogMan::Msg::EFmt("[smc-atomic] ml657 #{} handled pc {:X} -> {:X} fault {:X}", ++SmcAtomicCount, SmcPc,
@@ -2385,7 +2535,9 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
 #endif
 
   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT &&
+      Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT, false,
+                                       Exception->NumberParameters >= 2 ? static_cast<uint64_t>(Exception->ExceptionInformation[1]) : 0)) {
     LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
     return true;
   }
@@ -3787,6 +3939,25 @@ NTSTATUS ThreadInit() {
   return STATUS_SUCCESS;
 }
 
+#ifdef FEX_IOS_HOST
+// ml-er6: keep another thread's FEX state at ThreadTerm (see there). Read once. Off with
+// MADEIRA_EC_TERM_KEEP=0, and off when MADEIRA_REAL_SUSPEND=1 (parsed as the wineserver does,
+// mach_ios.c ios_real_suspend_enabled): then the suspend really stops the victim and the free is safe.
+static bool IosEcTermKeep() {
+  static const bool Keep = [] {
+    const char* K = getenv("MADEIRA_EC_TERM_KEEP");
+    const char* R = getenv("MADEIRA_REAL_SUSPEND");
+    const bool Off = K && strcmp(K, "0") == 0;
+    const bool Real = R && R[0] == '1';
+    LogMan::Msg::EFmt("[thread-term] ml-er6 keep-other-thread-state {}", Off ? "off (MADEIRA_EC_TERM_KEEP=0)" :
+                                                                         Real ? "off (MADEIRA_REAL_SUSPEND=1)" :
+                                                                                "on");
+    return !Off && !Real;
+  }();
+  return Keep;
+}
+#endif
+
 NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
   if (!FEX::Windows::ValidateHandleAccess(Thread, THREAD_TERMINATE)) {
     // ml435 (#73): every exit that bails here leaks the thread's rpmalloc heap
@@ -3822,6 +3993,34 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
     }
     return Err;
   }
+
+#ifdef FEX_IOS_HOST
+  /* ml-er6 (engine review item 6): the WOW64 ml1200 rule, for ARM64EC. On iOS the NtSuspendThread above
+   * is logical unless MADEIRA_REAL_SUSPEND=1, so a thread ended from another thread is still running in
+   * the JIT here, and the teardown below (frontend data, call-ret stack, block ring, FEXCore state) is a
+   * use-after-free under it. Keep that state: the victim dies at its next server request. Its Threads
+   * entry stays too, so code invalidation still reaches it (thread ids are never reused, ml400). Its
+   * sweep slot goes now: the slot points at InSimulation in the victim's CPU area, which ntdll frees
+   * with the TEB, so the sweeper must stop reading it. Cost: the code generation the victim holds
+   * stays pinned. env.MADEIRA_EC_TERM_KEEP = 0 restores the free. */
+  if (!Self && IosEcTermKeep()) {
+    bool Known;
+    {
+      std::scoped_lock Lock(ThreadCreationMutex);
+      Known = Threads.find(ThreadTID) != Threads.end();
+    }
+    if (Known) {
+      IosSweepUnregisterThread(CPUArea.ThreadState()); // no locks held, as at the call below
+      static std::atomic<uint32_t> KeepCount;
+      const uint32_t N = KeepCount.fetch_add(1) + 1;
+      if (N <= 32 || (N & 255) == 0) {
+        LogMan::Msg::EFmt("[thread-term] ml-er6 #{} TID {:#x} terminated by TID {:#x}: its FEX state is kept (no real suspend on iOS)",
+                          N, ThreadTID, GetCurrentThreadId());
+      }
+      return STATUS_SUCCESS;
+    }
+  }
+#endif
 
   {
     std::scoped_lock Lock(ThreadCreationMutex);
