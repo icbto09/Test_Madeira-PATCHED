@@ -21913,21 +21913,6 @@ static HRESULT STDMETHODCALLTYPE device_EnqueueMakeResident(ID3D12Device10 *This
     if (!fence) return E_INVALIDARG;
     return fence_Signal(fence, value);   /* resident already; complete the request at once */
 }
-/* PRAGMATA (RE Engine) calls Evict about a minute in, once its first frames are
- * up; the stub's E_NOTIMPL made it raise its error box (TaskDialogIndirect,
- * which this prefix's comctl32 can't show), and the process ended with
- * 0xC000001D. Unified memory: nothing is ever paged out, so both residency
- * calls succeed at once, like SetResidencyPriority / EnqueueMakeResident. */
-static HRESULT STDMETHODCALLTYPE device_MakeResident(ID3D12Device10 *This, UINT n, ID3D12Pageable *const *objs) {
-    (void)This;
-    if (n && !objs) return E_INVALIDARG;
-    return S_OK;
-}
-static HRESULT STDMETHODCALLTYPE device_Evict(ID3D12Device10 *This, UINT n, ID3D12Pageable *const *objs) {
-    (void)This;
-    if (n && !objs) return E_INVALIDARG;
-    return S_OK;
-}
 static void STDMETHODCALLTYPE device_RemoveDevice(ID3D12Device10 *This) {
     struct mad_device *d = (struct mad_device *)This;
     d3d12_log("[madeira-d3d12] RemoveDevice requested by the application\n");
@@ -22635,8 +22620,6 @@ static void build_vtables(void) {
     g_device_vtbl.MakeResident                       = device_MakeResident;
     g_device_vtbl.Evict                              = device_Evict;
     g_device_vtbl.EnqueueMakeResident                = device_EnqueueMakeResident;
-    g_device_vtbl.MakeResident                       = device_MakeResident;
-    g_device_vtbl.Evict                              = device_Evict;
     g_device_vtbl.RemoveDevice                       = device_RemoveDevice;
     g_device_vtbl.GetDeviceRemovedReason             = device_GetDeviceRemovedReason;
     g_device_vtbl.GetAdapterLuid                     = device_GetAdapterLuid;
