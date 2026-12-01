@@ -64,3 +64,9 @@ licence (MIT).
   pipeline data set serializer) into `$MESA_SHADER_CACHE_DIR/kk-metal-archive/*.mtl4a` and later runs
   pass them as lookup archives; `[kk-archive]` lines. Unset or anything but 1: as upstream.
   Touches only `bridge/mtl_compiler.m`.
+- `kosmickrisp-ios-0010-int64-atomic-min-max.patch` (0.2.100, PRAGMATA): Metal has no fetching
+  64-bit atomics, only non-fetching `atomic_max_explicit`/`atomic_min_explicit` on device
+  `atomic_ulong`. Before compiling MSL, `tN = atomic_fetch_max|min_explicit((device atomic_ulong*)...)`
+  becomes `tN = 0; atomic_max|min_explicit(...)`; a `[kk-i64atomic]` line counts rewrites and those
+  whose old value was read (that value is now 0). `MADEIRA_KK_I64_ATOMIC_REWRITE=0` turns it off.
+  Touches only `bridge/mtl_compiler.m`; applies after 0009.

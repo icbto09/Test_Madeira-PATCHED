@@ -1,0 +1,189 @@
+Madeira, 2026-11-30. MIT, like Mesa.
+
+KosmicKrisp emits every 64-bit atomic umax/umin as
+"tN = atomic_fetch_max_explicit((device atomic_ulong*)p, v, order);". Metal has no
+fetching 64-bit atomics: on device memory it has only atomic_max_explicit and
+atomic_min_explicit on atomic_ulong, returning nothing, so Apple's compiler rejects the
+library and the pipeline fails (PRAGMATA through vkd3d-proton: "Fatal D3D error
+(1, E_FAIL)" during shader compilation; three compute shaders, InterlockedMax on a
+64-bit buffer). Rewrite those statements to "tN = 0; atomic_max_explicit(...);" before
+compiling. When tN is read later the old value is lost; each rewrite logs a
+"[kk-i64atomic]" line saying how many were read. MADEIRA_KK_I64_ATOMIC_REWRITE = 0
+turns it off.
+
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -333,4 +333,156 @@
+ }
+ 
++#include <ctype.h>
++#include <stdbool.h>
++
++/* Madeira: Metal has no fetching 64-bit atomics; on device memory it has only
++ * atomic_max_explicit/atomic_min_explicit on atomic_ulong, which return
++ * nothing. KosmicKrisp emits "tN = atomic_fetch_max_explicit((device
++ * atomic_ulong*)p, v, order);" for every 64-bit umax/umin, and Apple's compiler
++ * rejects it (PRAGMATA: InterlockedMax on a 64-bit buffer, result unused).
++ * Rewrite such statements to "tN = 0; atomic_max_explicit(...);". If tN is
++ * read later the shader now sees 0 instead of the old value; count those and
++ * say so. Returns a malloc'd copy, or NULL when nothing was rewritten. */
++static bool
++kk_i64_ident_char(char c)
++{
++   return isalnum((unsigned char)c) || c == '_';
++}
++
++static unsigned
++kk_i64_count_ident(const char *src, const char *name, size_t len)
++{
++   unsigned n = 0;
++   for (const char *p = src; (p = strstr(p, name)); p += len) {
++      if ((p == src || !kk_i64_ident_char(p[-1])) && !kk_i64_ident_char(p[len]))
++         n++;
++   }
++   return n;
++}
++
++static char *
++kk_i64_atomic_rewrite(const char *src, unsigned *rewritten, unsigned *result_read)
++{
++   static const char *const ops[] = { "max", "min" };
++   static const char *const types[] = { "(device atomic_ulong*)", "(device atomic_ulong *)" };
++   char *out = NULL;
++   const char *cur = src;
++
++   *rewritten = 0;
++   *result_read = 0;
++   for (;;) {
++      /* earliest match of any op/type */
++      const char *best = NULL;
++      unsigned best_op = 0;
++      size_t best_len = 0;
++      for (unsigned o = 0; o < 2; o++) {
++         for (unsigned t = 0; t < 2; t++) {
++            char pat[96];
++            snprintf(pat, sizeof(pat), "atomic_fetch_%s_explicit(%s", ops[o], types[t]);
++            const char *m = strstr(cur, pat);
++            if (m && (!best || m < best)) {
++               best = m;
++               best_op = o;
++               best_len = strlen("atomic_fetch_xxx_explicit");
++            }
++         }
++      }
++      if (!best)
++         break;
++
++      /* statement start: back to the previous ';', '{', '}' or newline */
++      const char *start = best;
++      while (start > src && !strchr(";{}\n", start[-1]))
++         start--;
++      const char *eq = best;
++      while (eq > start && eq[-1] == ' ')
++         eq--;
++      if (eq == start || eq[-1] != '=') {
++         cur = best + best_len;
++         continue;
++      }
++      const char *name_end = eq - 1;
++      while (name_end > start && name_end[-1] == ' ')
++         name_end--;
++      const char *name_begin = name_end;
++      while (name_begin > start && kk_i64_ident_char(name_begin[-1]))
++         name_begin--;
++      const char *lhs_begin = start;
++      while (lhs_begin < name_begin && isspace((unsigned char)*lhs_begin))
++         lhs_begin++;
++      if (name_begin == name_end) {
++         cur = best + best_len;
++         continue;
++      }
++      /* end of the call: matching ')' then ';' */
++      const char *args = best + best_len;   /* at '(' */
++      int depth = 0;
++      const char *close = NULL;
++      for (const char *q = args; *q; q++) {
++         if (*q == '(')
++            depth++;
++         else if (*q == ')' && --depth == 0) {
++            close = q;
++            break;
++         }
++      }
++      if (!close || close[1] != ';') {
++         cur = best + best_len;
++         continue;
++      }
++
++      size_t name_len = (size_t)(name_end - name_begin);
++      char name[128];
++      if (name_len >= sizeof(name)) {
++         cur = best + best_len;
++         continue;
++      }
++      memcpy(name, name_begin, name_len);
++      name[name_len] = 0;
++      /* declaration (if separate) + this assignment; more means it is read */
++      bool inline_decl = lhs_begin != name_begin;
++      if (kk_i64_count_ident(src, name, name_len) > (inline_decl ? 1u : 2u))
++         (*result_read)++;
++
++      /* build: prefix | LHS " = 0; atomic_<op>_explicit" ARGS ";" | rest */
++      const char *base = out ? out : src;
++      size_t pre = (size_t)(lhs_begin - base);
++      size_t lhs_len = (size_t)(name_end - lhs_begin);
++      size_t args_len = (size_t)(close + 1 - args);
++      const char *rest = close + 1;   /* at ';' */
++      size_t rest_len = strlen(rest);
++      char call[32];
++      snprintf(call, sizeof(call), "atomic_%s_explicit", ops[best_op]);
++      size_t total = pre + lhs_len + 6 + strlen(call) + args_len + rest_len + 1;
++      char *n = malloc(total);
++      if (!n)
++         break;
++      char *w = n;
++      memcpy(w, base, pre); w += pre;
++      memcpy(w, lhs_begin, lhs_len); w += lhs_len;
++      memcpy(w, " = 0; ", 6); w += 6;
++      memcpy(w, call, strlen(call)); w += strlen(call);
++      memcpy(w, args, args_len); w += args_len;
++      size_t resume = (size_t)(w - n);
++      memcpy(w, rest, rest_len + 1);
++      free(out);
++      out = n;
++      src = out;   /* later counts look at the rewritten text */
++      cur = out + resume;
++      (*rewritten)++;
++   }
++   return out;
++}
++static bool
++kk_i64_atomic_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("MADEIRA_KK_I64_ATOMIC_REWRITE");
++      on = (e && !strcmp(e, "0")) ? 0 : 1;
++   }
++   return on == 1;
++}
++
+ /* Compiler */
+ mtl_compiler *
+@@ -362,5 +514,15 @@
+    @autoreleasepool {
+       id<MTL4Compiler> comp = kk_arch_pick((id<MTL4Compiler>)compiler);
+-      NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
++      unsigned kk_i64_n = 0, kk_i64_read = 0;
++      char *kk_i64_src = kk_i64_atomic_enabled() ? kk_i64_atomic_rewrite(src, &kk_i64_n, &kk_i64_read) : NULL;
++      if (kk_i64_src) {
++         static atomic_uint kk_i64_said;
++         if (atomic_fetch_add(&kk_i64_said, 1) < 64)
++            fprintf(stderr, "[kk-i64atomic] %u 64-bit atomic min/max rewritten to Metal's non-fetching form; "
++                    "%u of them had their old value read (now 0)%s\n", kk_i64_n, kk_i64_read,
++                    kk_i64_read ? ": that shader may misbehave" : "");
++      }
++      NSString *ns_src = [NSString stringWithCString:(kk_i64_src ? kk_i64_src : src) encoding:NSASCIIStringEncoding];
++      free(kk_i64_src);
+ 
+       MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
