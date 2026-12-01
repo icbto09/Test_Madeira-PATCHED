@@ -86,4 +86,6 @@ licence (MIT).
   usual case) never reached the disk cache; it is now made (weak references, as NVK). And
   `MADEIRA_KK_VRAM_MB` = N caps the reported GPU heap and budget at N MiB (default: Metal's
   recommended working set, 8 GB on an A20 Pro iPhone).
+- `kosmickrisp-ios-0038-mem-census-by-use.patch` (fork, PRAGMATA): "[kk-mem] heaps by use": app
+  memory, descriptor pools, command buffers, other; and a line per descriptor pool of 16 MiB or more.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.

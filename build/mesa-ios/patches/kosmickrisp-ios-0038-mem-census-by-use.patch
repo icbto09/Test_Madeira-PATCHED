@@ -1,0 +1,161 @@
+KosmicKrisp: [kk-mem] heaps by use
+
+Madeira, 2026-12-01. MIT, like Mesa.
+
+PRAGMATA through vkd3d-proton now finishes its last load and is killed right after, at
+8 GB: Metal heaps went from 3.9 to 4.7 GB (283 to 547 heaps) in the last 40 seconds,
+and Madeira's memory map puts 5 GB under tag 100 (IOAccelerator). Say what the heaps
+are for: "[kk-mem] heaps by use (MiB): app memory (vkAllocateMemory), descriptor
+pools, command buffers, other", next to 0036's line, and one line for each
+descriptor pool of 16 MiB or more (vkd3d-proton sizes them from the game's
+descriptor heaps; first 24).
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -103,6 +103,7 @@
+  * MTLDevice.currentAllocatedSize, which also counts pipeline code and textures.
+  * MADEIRA_KK_MEM_LOG=0 turns the lines off. */
+ static struct {
++   int64_t kind_bytes[KK_CENSUS_KINDS];
+    int64_t bo_bytes, bo_peak, shader_msl, shader_msl_peak;
+    int32_t bos, shaders, shaders_peak;
+    int64_t last_ns;
+@@ -152,6 +153,13 @@
+ #endif
+    uint64_t mtl = dev ? mtl_device_current_allocated_size(dev->mtl_handle) : 0;
+    fprintf(stderr,
++           "[kk-mem] heaps by use (MiB): app memory %lld, descriptor pools %lld, "
++           "command buffers %lld, other %lld\n",
++           (long long)(p_atomic_read(&kk_mc.kind_bytes[KK_CENSUS_MEMORY]) >> 20),
++           (long long)(p_atomic_read(&kk_mc.kind_bytes[KK_CENSUS_DESCRIPTORS]) >> 20),
++           (long long)(p_atomic_read(&kk_mc.kind_bytes[KK_CENSUS_COMMANDS]) >> 20),
++           (long long)(p_atomic_read(&kk_mc.kind_bytes[KK_CENSUS_OTHER]) >> 20));
++   fprintf(stderr,
+            "[kk-mem] heaps %lld MiB in %d (peak %lld MiB) | shaders %d (peak %d), "
+            "their MSL text %lld MiB (peak %lld MiB) | Metal device allocated %llu MiB | "
+            "iOS allows %llu MiB more (off: MADEIRA_KK_MEM_LOG=0)\n",
+@@ -164,6 +172,16 @@
+ }
+ 
+ void
++kk_bo_census_kind(struct kk_bo *bo, enum kk_census_kind kind)
++{
++   if (!bo || !bo->census || kind == bo->census_kind)
++      return;
++   p_atomic_add(&kk_mc.kind_bytes[bo->census_kind], -(int64_t)bo->size_B);
++   p_atomic_add(&kk_mc.kind_bytes[kind], (int64_t)bo->size_B);
++   bo->census_kind = kind;
++}
++
++void
+ kk_mem_census_shader(struct kk_device *dev, int delta, int64_t msl_bytes)
+ {
+    if (!kk_mem_census_on())
+@@ -247,6 +265,8 @@
+ 
+    if (kk_mem_census_on()) {
+       bo->census = true;
++      bo->census_kind = KK_CENSUS_OTHER;
++      p_atomic_add(&kk_mc.kind_bytes[KK_CENSUS_OTHER], (int64_t)size_B);
+       p_atomic_inc(&kk_mc.bos);
+       kk_mc_max(&kk_mc.bo_peak, p_atomic_add_return(&kk_mc.bo_bytes, (int64_t)size_B));
+       kk_mem_census_tick(dev);
+@@ -279,6 +299,7 @@
+       mtl_release(bo->mtl_handle);
+ 
+    if (bo->census) {
++      p_atomic_add(&kk_mc.kind_bytes[bo->census_kind], -(int64_t)bo->size_B);
+       p_atomic_dec(&kk_mc.bos);
+       p_atomic_add(&kk_mc.bo_bytes, -(int64_t)bo->size_B);
+       kk_mem_census_tick(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -24,6 +24,7 @@
+    uint64_t gpu; // GPU address
+    void *cpu;    // CPU address
+    bool census;  // Madeira: counted by kk_alloc_bo in the [kk-mem] census
++   uint8_t census_kind; // Madeira 0038: enum kk_census_kind
+ };
+ 
+ struct kk_ptr {
+@@ -50,6 +51,17 @@
+  * kk_alloc_bo, live shaders and the MSL text they keep, next to what Metal and
+  * iOS report. A line at most every 10 s, when something changed. */
+ void kk_mem_census_shader(struct kk_device *dev, int delta, int64_t msl_bytes);
++
++/* Madeira 0038: what the heaps are for. kk_alloc_bo counts a heap as "other";
++ * the caller that knows says what it is. */
++enum kk_census_kind {
++   KK_CENSUS_OTHER = 0,
++   KK_CENSUS_MEMORY,      /* vkAllocateMemory */
++   KK_CENSUS_DESCRIPTORS, /* descriptor pools */
++   KK_CENSUS_COMMANDS,    /* command buffer upload and large command buffer BOs */
++   KK_CENSUS_KINDS
++};
++void kk_bo_census_kind(struct kk_bo *bo, enum kk_census_kind kind);
+ void kk_mem_census_tick(struct kk_device *dev);
+ 
+ #endif /* KK_BO_H */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -711,6 +711,7 @@
+          vk_command_buffer_set_error(&cmd->vk, result);
+          return (struct kk_ptr){0};
+       }
++      kk_bo_census_kind(buffer, KK_CENSUS_COMMANDS);
+       util_dynarray_append(&cmd->large_bos, buffer);
+ 
+       return (struct kk_ptr){
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -31,6 +31,7 @@
+       vk_free(&pool->vk.alloc, bo);
+       return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    }
++   kk_bo_census_kind(bo->bo, KK_CENSUS_COMMANDS);
+ 
+    *bo_out = bo;
+    return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -7,6 +7,9 @@
+ 
+ #include "kk_descriptor_set.h"
+ 
++#include "util/u_atomic.h"
++#include <stdio.h>
++
+ #include "kk_bo.h"
+ #include "kk_buffer.h"
+ #include "kk_buffer_view.h"
+@@ -526,6 +529,14 @@
+          kk_destroy_descriptor_pool(dev, pAllocator, pool);
+          return result;
+       }
++      kk_bo_census_kind(pool->bo, KK_CENSUS_DESCRIPTORS);
++      /* Madeira 0038: a big pool is worth one line (vkd3d-proton sizes its
++       * pools from the game's descriptor heaps). */
++      static int kk_big_pools_said;
++      if (mem_size >= (16ull << 20) && p_atomic_inc_return(&kk_big_pools_said) <= 24)
++         fprintf(stderr, "[kk-mem] descriptor pool of %llu MiB: %u sets, %u pool sizes\n",
++                 (unsigned long long)(pool->bo->size_B >> 20), pCreateInfo->maxSets,
++                 pCreateInfo->poolSizeCount);
+ 
+       /* The BO may be larger thanks to GPU page alignment.  We may as well
+        * make that extra space available to the client.
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -146,6 +146,7 @@
+          kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment, &mem->bo);
+       if (result != VK_SUCCESS)
+          goto fail_alloc;
++      kk_bo_census_kind(mem->bo, KK_CENSUS_MEMORY);
+    }
+ 
+    *pMem = kk_device_memory_to_handle(mem);
