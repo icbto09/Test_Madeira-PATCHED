@@ -1,0 +1,108 @@
+vkd3d-proton: MADEIRA_VKD3D_FAKE_TILED, a tiled tier without sparse binding
+
+Madeira, 2026-11-30. LGPL-2.1-or-later like vkd3d-proton.
+
+KosmicKrisp has no sparse binding, so vkd3d reports TiledResourcesTier 0 (and 0007
+keeps it there under a feature level override, because real reserved resources
+crashed). PRAGMATA then never creates its 41 reserved buffers, and its render thread
+looks a resource up in a remap table (reserved buffer -> placed buffer) that is
+switched on but was never filled: a null bucket read about a second in. Madeira's
+own D3D12 reports tier 2 with fully backed reserved resources and gets past it.
+
+With MADEIRA_VKD3D_FAKE_TILED = N (1-3; another non-zero value means 2) and a driver
+that reports no tier, report tier N. Independently of the variable, a driver without
+sparse binding now makes every reserved resource with the fallback this file already
+had for formats a driver cannot make sparse: a fully backed committed resource whose
+UpdateTileMappings/CopyTileMappings are ignored.
+
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -23625,6 +23625,14 @@
+             iface, dst_resource, dst_region_start_coordinate, src_resource,
+             src_region_start_coordinate, region_size, flags);
+ 
++    /* Madeira: like UpdateTileMappings, ignore fallback (fully backed) reserved
++     * resources; without sparse binding there is no queue to bind on. */
++    if (!(dst_res->flags & VKD3D_RESOURCE_RESERVED) || !(src_res->flags & VKD3D_RESOURCE_RESERVED))
++    {
++        WARN("Ignoring CopyTileMappings call on fallback reserved resource.\n");
++        return;
++    }
++
+     sub.type = VKD3D_SUBMISSION_BIND_SPARSE;
+     sub.bind_sparse.mode = VKD3D_SPARSE_MEMORY_BIND_MODE_COPY;
+     sub.bind_sparse.bind_count = region_size->NumTiles;
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -10297,6 +10297,37 @@
+     }
+ }
+ 
++/* Madeira (PRAGMATA, 2026-11-30): KosmicKrisp has no sparse binding, so vkd3d
++ * reports TiledResourcesTier 0. PRAGMATA then takes a path where it never
++ * creates reserved buffers, and its render thread looks a resource up in a
++ * remap table that is switched on but was never filled: a null bucket read and
++ * a crash about a second in. Madeira's own D3D12 reports tier 2 with fully
++ * backed reserved resources and gets past it. MADEIRA_VKD3D_FAKE_TILED=N (1-3;
++ * any other non-zero value means 2) does the same here: reserved resources
++ * become committed ones (resource.c) and tile mapping calls are ignored, so
++ * what a game writes through a heap it maps tiles from is not seen through the
++ * reserved resource. Only acts when the driver itself reports no tiled tier. */
++static void madeira_fake_tiled(struct d3d12_device *device)
++{
++    D3D12_FEATURE_DATA_D3D12_OPTIONS *options = &device->d3d12_caps.options;
++    char env[16];
++    int tier;
++
++    if (!vkd3d_get_env_var("MADEIRA_VKD3D_FAKE_TILED", env, sizeof(env)) || !env[0] || !strcmp(env, "0"))
++        return;
++    if (options->TiledResourcesTier != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED)
++    {
++        INFO("MADEIRA_VKD3D_FAKE_TILED: the driver already gives tiled tier %u, left alone.\n",
++                options->TiledResourcesTier);
++        return;
++    }
++    tier = atoi(env);
++    if (tier < 1 || tier > 3)
++        tier = 2;
++    options->TiledResourcesTier = (D3D12_TILED_RESOURCES_TIER)tier;
++    INFO("MADEIRA_VKD3D_FAKE_TILED: reporting tiled resources tier %d; reserved resources are fully backed.\n", tier);
++}
++
+ static void d3d12_device_caps_override(struct d3d12_device *device)
+ {
+     D3D12_TILED_RESOURCES_TIER tiled_tier_before;
+@@ -10416,6 +10447,7 @@
+ 
+     d3d12_device_caps_override(device);
+     d3d12_device_caps_override_application(device);
++    madeira_fake_tiled(device);
+ }
+ 
+ static void vkd3d_init_shader_extensions(struct d3d12_device *device)
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -4933,6 +4933,23 @@
+     struct d3d12_resource *object;
+     HRESULT hr;
+ 
++    /* Madeira: without sparse binding (KosmicKrisp on Apple GPUs) a real reserved
++     * resource cannot be bound and crashed in vkd3d_queue_acquire(NULL). When
++     * MADEIRA_VKD3D_FAKE_TILED reports a tiled tier anyway (see device.c), every
++     * reserved resource is made fully backed, the way this file already does for
++     * formats the driver cannot make sparse; UpdateTileMappings and
++     * CopyTileMappings ignore such resources. */
++    if (!device->device_info.features2.features.sparseBinding)
++    {
++        static unsigned int said;
++        if (said++ < 8)
++            INFO("Reserved %s %"PRIu64" x %u: no sparse binding, fully backed committed resource instead.\n",
++                    desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? "buffer" : "texture",
++                    (uint64_t)desc->Width, desc->Height);
++        return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
++                optimized_clear_value, num_castable_formats, castable_formats, resource);
++    }
++
+     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+     {
+         format = vkd3d_get_format(device, desc->Format, !!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
