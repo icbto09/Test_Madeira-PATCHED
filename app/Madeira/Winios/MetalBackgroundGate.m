@@ -26,7 +26,9 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 
+#include <dlfcn.h>
 #include <pthread.h>
+#include <string.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -36,6 +38,27 @@ static pthread_mutex_t mbg_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mbg_cond = PTHREAD_COND_INITIALIZER;
 static int mbg_inactive;
 static unsigned mbg_logged;
+/* 1 (default): while inactive, a commit whose caller is SwiftUI's RenderBox is not held. Held, it left
+ * the main thread waiting on RenderBox in the scene-update watchdog (10 s) when Madeira went to the
+ * background: 0x8BADF00D, Sentry GET-HELP-LOGS-31W. 0 = hold every off-main commit (0.2.180). Only
+ * RenderBox is matched (not all system images): a tail-called commit could show libdispatch as caller. */
+static int mbg_skip_render = 1;
+
+void madeira_metal_gate_skip_system(int on) { mbg_skip_render = on; }
+
+static int mbg_inactive_now(void) {
+    pthread_mutex_lock(&mbg_lock);
+    int v = mbg_inactive;
+    pthread_mutex_unlock(&mbg_lock);
+    return v;
+}
+
+/* Looked up only while inactive, never on the active render path. */
+static int mbg_caller_is_renderbox(void *ra) {
+    Dl_info info;
+    if (!ra || !dladdr(ra, &info) || !info.dli_fname) return 0;
+    return strstr(info.dli_fname, "/RenderBox.framework/") != NULL;
+}
 
 static Class mbg_class[MBG_CLASSES];
 static IMP mbg_orig[MBG_CLASSES];
@@ -70,7 +93,9 @@ static void mbg_commit(id self, SEL cmd) {
     for (Class c = object_getClass(self); c && !orig; c = class_getSuperclass(c))
         for (int i = 0; i < mbg_count; i++)
             if (mbg_class[i] == c) { orig = mbg_orig[i]; break; }
-    if (![NSThread isMainThread]) mbg_wait();
+    if (![NSThread isMainThread]) {
+        if (!(mbg_skip_render && mbg_inactive_now() && mbg_caller_is_renderbox(__builtin_return_address(0)))) mbg_wait();
+    }
     if (orig) ((void (*)(id, SEL))orig)(self, cmd);
 }
 

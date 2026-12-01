@@ -377,7 +377,15 @@ DEF_OP(ExitFunction) {
 
       // Note: sub+cbnz used over cmp+br to preserve flags.
       sub(TMP1, TMP1, RipReg.X());
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      if (IosL1NullGuardEnabled()) {
+        // MADEIRA [l1-null-guard]: an entry whose host code is 0 is empty and must not be taken (RIP 0).
+        ARMEmitter::ForwardLabel L1NullMiss;
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &L1NullMiss);
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &SkipFullLookup);
+        (void)Bind(&L1NullMiss);
+      } else {
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      }
     } else {
       /* MADEIRA (125hz, ml920): set-associative probe (LookupCache::L1_WAYS). The set pointer is kept
        * in TMP3, which is emitter scratch and dead at a block exit. A way-0 hit costs the same as the
@@ -390,7 +398,16 @@ DEF_OP(ExitFunction) {
       for (size_t Way = 0; Way < LookupCache::L1_WAYS; ++Way) {
         ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP3, Way * sizeof(LookupCache::LookupCacheEntry));
         sub(TMP1, TMP1, RipReg.X());
-        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+        if (IosL1NullGuardEnabled()) {
+          // MADEIRA [l1-null-guard]: an entry whose host code is 0 is empty and must not be taken (RIP 0).
+          // TMP2 is only read again on a hit (SkipFullLookup) or overwritten below, so a miss here is harmless.
+          ARMEmitter::ForwardLabel L1NullMiss;
+          (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &L1NullMiss);
+          (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &SkipFullLookup);
+          (void)Bind(&L1NullMiss);
+        } else {
+          (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+        }
       }
     }
     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));

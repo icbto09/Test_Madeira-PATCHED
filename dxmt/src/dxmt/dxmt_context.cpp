@@ -39,6 +39,7 @@ namespace dxmt {
 
 ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib) :
     device_(device),
+    queue_(queue),
     lib(lib),
     emulated_cmd(device, lib, *this),
     clear_rt_cmd(device, *this),
@@ -48,8 +49,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     resolve_texture_cmd(device, lib, *this),
     stretch_blit_cmd(device, lib, *this),
     tile_barrier_cmd(device, lib, *this),
-    timestamp_state_(device),
-    queue_(queue) {
+    timestamp_state_(device) {
   dummy_sampler_info_.support_argument_buffers = true;
   dummy_sampler_info_.border_color = WMTSamplerBorderColorTransparentBlack;
   dummy_sampler_info_.compare_function = WMTCompareFunctionNever;
@@ -1771,20 +1771,32 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       if (render->render_target_array_length != clear->array_length)
         break;
 
+      // MADEIRA (ml-er12): retire a clear only where the pass took it. Ported
+      // from gamesir-labs/dxmt 0ff0b5c723 (David Acevedo, LGPL-2.1+). A matched
+      // attachment that is not Load already carries another clear, so this one
+      // cannot go into the pass descriptor; it stays its own encoder (one more
+      // pass) instead of being dropped. MADEIRA_DXMT_KEEP_CLEAR=0 restores the
+      // old drop.
+      static const bool keep_clear = env::getEnvVar("MADEIRA_DXMT_KEEP_CLEAR") != "0";
+
       if (clear->clear_dsv) {
         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
           if (depth_attachment->load_action == WMTLoadActionLoad) {
             depth_attachment->clear_depth = clear->depth_stencil.first;
             depth_attachment->load_action = WMTLoadActionClear;
+            clear->clear_dsv &= ~1;
+          } else if (!keep_clear) {
+            clear->clear_dsv &= ~1;
           }
-          clear->clear_dsv &= ~1;
         }
         if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
           if (stencil_attachment->load_action == WMTLoadActionLoad) {
             stencil_attachment->clear_stencil = clear->depth_stencil.second;
             stencil_attachment->load_action = WMTLoadActionClear;
+            clear->clear_dsv &= ~2;
+          } else if (!keep_clear) {
+            clear->clear_dsv &= ~2;
           }
-          clear->clear_dsv &= ~2;
         }
         if (clear->clear_dsv == 0) {
           render->fence_update.merge(clear->fence_update);
@@ -1798,6 +1810,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         }
       } else {
         if (auto attachment = isClearColorSignatureMatched(clear, render)) {
+          if (keep_clear && attachment->load_action != WMTLoadActionLoad)
+            break; // ml-er12: keep the clear as its own encoder
           if (attachment->load_action == WMTLoadActionLoad) {
             attachment->load_action = WMTLoadActionClear;
             attachment->clear_color = clear->color;

@@ -44,6 +44,13 @@ enum GetHelp {
     /// The "<game> Stopped. Get Help?" offer in the library after a game stopped by itself or Madeira
     /// closed while it ran. 0 hides only the offer.
     static let offers = MadeiraConfig.flag("MADEIRA_GET_HELP_OFFER")
+    /// (stopped-smart) The "Stopped" offer only for a real crash, never for an installer, a helper program or a game's
+    /// own exit; its words say why; it names the game on the library's stage; an older offer goes when a new game starts.
+    /// env.MADEIRA_STOPPED_SMART = 0: the old rule and text.
+    static let stoppedSmart = MadeiraConfig.flag("MADEIRA_STOPPED_SMART")
+    /// (get-help-froze) "Game stuck? Get Help" in the in-game Session menu: Get Help reads the log so far while the game
+    /// is still running. env.MADEIRA_GET_HELP_FROZE_ROW = 0 hides the row.
+    static let frozeRow = MadeiraConfig.flag("MADEIRA_GET_HELP_FROZE_ROW")
     /// (rate-after-run) The one-tap "How did <game> go?" card after a clean run of 60 s or more.
     /// env.MADEIRA_RATE_PROMPT = 0: the card never shows and nothing is recorded or sent.
     static let rateEnabled = MadeiraConfig.flag("MADEIRA_RATE_PROMPT") && enabled
@@ -404,6 +411,62 @@ struct GetHelpTarget: Identifiable, Equatable {
     var error: String? = nil
     /// (get-help-auto) Opened over the starting screen: closing it goes back to the library.
     var onStartScreen = false
+    /// (stopped-smart) The plain sentence the "<game> Stopped" alert showed (what Madeira knows
+    /// about why it stopped); the sheet shows the same sentence on top.
+    var cause: String? = nil
+    /// (get-help-froze) Opened from the in-game menu while the game still runs: the report says the player saw it
+    /// freeze, the last screen has no Play Again (the game is still up), Done goes back to the game.
+    var live = false
+    /// (stopped-offer-checks) The game never showed a window: the offer does not say it "closed".
+    var noWindow = false
+}
+
+/// (get-help-tidy) Plain words for players. The Get Help server and Madeira's own error texts
+/// carry program names, "JIT", "Madeira Dock" and "Export the log". `plain` swaps those for words
+/// anyone reads; the screens show the original in a collapsed "Details" when it differs.
+/// Off: env.MADEIRA_GET_HELP_TIDY = 0 (every screen shows the text as it was).
+enum PlainWords {
+    static var on: Bool { MadeiraConfig.flag("MADEIRA_GET_HELP_TIDY") }
+    static func plain(_ text: String) -> String {
+        guard on else { return text }
+        var t = text
+        let swaps: [(String, String)] = [
+            ("Export the log and try again.", "Try again."),
+            ("Madeira Dock", "Madeira's game launcher"),
+            ("JIT memory", "memory"), ("JIT pool", "memory"),
+        ]
+        for (a, b) in swaps { t = t.replacingOccurrences(of: a, with: b, options: .caseInsensitive) }
+        let regexes: [(String, String)] = [
+            (#"\s*Export the (diagnostics? |diagnostic )?log( to report it)?\.?"#, ""),
+            (#"Windows error 0x[0-9A-Fa-f]+( \([^)]*\))?"#, "a Windows error"),
+            (#"\b0x[0-9A-Fa-f]{5,}\b"#, "an error code"),
+            (#"\b[A-Za-z0-9_\-\.]+\.(exe|dll|sys)\b"#, "a program file"),
+        ]
+        for (pattern, with) in regexes {
+            t = t.replacingOccurrences(of: pattern, with: with, options: [.regularExpression, .caseInsensitive])
+        }
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// The original text, to show under "Details" when `plain` changed it; nil when there is nothing to add.
+    static func details(_ text: String) -> String? { on && plain(text) != text ? text : nil }
+    /// A title for an alert: the game's name when the message is about the game, else "Madeira".
+    static func alertTitle(for message: String?) -> String {
+        guard on else { return L("Library") }
+        if let game = LogTrail.lastTitle, let message, message.contains(game) { return game }
+        return "Madeira"
+    }
+}
+
+/// (get-help-tidy) A caption "Details" that opens to the original, technical text.
+struct PlainDetails: View {
+    let original: String
+    var body: some View {
+        DisclosureGroup(L("Details")) {
+            Text(original).font(.footnote).foregroundStyle(.secondary)
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.footnote)
+    }
 }
 
 /// The offer after a game stopped by itself, the sheet that opens by itself after a launch
@@ -411,6 +474,11 @@ struct GetHelpTarget: Identifiable, Equatable {
 @MainActor final class GetHelpCenter: ObservableObject {
     static let shared = GetHelpCenter()
     @Published var offer: GetHelpTarget?
+    /// (stopped-smart) The game the Library should put on its stage when the "Stopped" box shows,
+    /// so the box and the screen behind it are about the same game. The page takes it once (takeFocus).
+    struct FocusGame: Equatable { var title: String; var path: String }
+    @Published var focus: FocusGame?
+    func takeFocus() -> FocusGame? { defer { focus = nil }; return focus }
     /// The sheet over the library (LibraryView, GetHelpOffer).
     @Published var open: GetHelpTarget?
     /// (get-help-auto) The sheet over the starting screen (LibraryHUD, GetHelpStartScreen).
@@ -425,19 +493,94 @@ struct GetHelpTarget: Identifiable, Equatable {
         return lastShown.title == title && Date().timeIntervalSince(lastShown.at) < 300
     }
 
+    /// (stopped-smart) Is this end a crash worth a "Stopped" box, and the plain words for it.
+    /// Quiet (not a crash): a helper program (installer, prerequisite, redistributable) that ended
+    /// while the game's window showed; a game that showed its window, ran 2 minutes or more and
+    /// left with a plain exit code (its own Exit); an installer-like entry (title has install/setup)
+    /// that left without a window and without a Windows error. A Windows error or a Wine crash always counts.
+    /// Off: env.MADEIRA_STOPPED_SMART = 0 (the old rule: any Windows error, non-zero exit code or no window).
+    struct StopVerdict { var crashed: Bool; var words: String? }
+    nonisolated static func verdict(reason: String?, code: String, why: String, windowShown: Bool,
+                                    seconds: Double, wineCrash: Bool, title: String) -> StopVerdict {
+        let winErr = code.hasPrefix("Windows error")
+        let badCode = code.hasPrefix("exit code ") && !code.hasPrefix("exit code 0")
+        let noWindow = why == "it stopped before its window showed"
+        let legacy = reason == nil && (winErr || badCode || noWindow)
+        guard GetHelp.stoppedSmart else { return StopVerdict(crashed: legacy, words: nil) }
+        guard legacy else { return StopVerdict(crashed: false, words: nil) }
+        let hard = winErr || wineCrash
+        let lower = code.lowercased()
+        let helper = ["prereq", "vcredist", "vc_redist", "dxsetup", "dotnet", "redist", "setup", "install", "crashhandler",
+                      "crashreport", "unins"].contains { lower.contains($0) }
+        let titleLower = title.lowercased()
+        let installerTitle = ["install", "setup", "redist"].contains { titleLower.contains($0) }
+        if !hard, helper, windowShown { return quiet("a helper program's exit code, window showed") }
+        if !hard, windowShown, seconds >= 120 { return quiet("its own exit after \(Int(seconds)) s") }
+        if !hard, noWindow, installerTitle { return quiet("installer-like entry, no window") }
+        let lead: String
+        if winErr || wineCrash { lead = noWindow ? "%@ crashed before its window appeared." : "%@ crashed." }
+        else if noWindow { lead = "%@ stopped before its window appeared." }
+        else { lead = "%@ closed with an error." }
+        return StopVerdict(crashed: true,
+                           words: String(format: L(lead), title) + " " + L("Get Help looks at the log and tells you what to try."))
+    }
+    private nonisolated static func quiet(_ why: String) -> StopVerdict {
+        LogStore.shared.log("[get-help] stopped-smart: no offer (\(why))")
+        return StopVerdict(crashed: false, words: nil)
+    }
+
+    /// (stopped-smart) A new game session started: an offer for an earlier stop is stale, so it goes
+    /// (it showed another game's name over the new game's library).
+    nonisolated static func sessionStarted(title: String) {
+        guard GetHelp.stoppedSmart else { return }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                if let old = shared.offer {
+                    LogStore.shared.log("[get-help] offer for \(old.title) dropped: \(title) started")
+                    shared.offer = nil
+                }
+            }
+        }
+    }
+
     /// From LogTrail: a game ended by itself (`why` says how), or Madeira closed while it ran.
-    nonisolated static func stopped(title: String, windowsPath: String?, why: String) {
+    /// `cause`: the plain sentence for the alert (nil: the old fixed text).
+    nonisolated static func stopped(title: String, windowsPath: String?, why: String, cause: String? = nil) {
         guard GetHelp.enabled, GetHelp.offers else { return }
+        if offerChecks, isInstaller(windowsPath) {
+            LogStore.shared.log("[get-help] offer: \(title) (\(why)): skipped, an installer or setup program")
+            return
+        }
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 if shared.shownJustNow(title) {
                     LogStore.shared.log("[get-help] offer: \(title) (\(why)): Get Help already opened for this")
                     return
                 }
+                // (stopped-smart) Another game is running now: this stop is old news.
+                if GetHelp.stoppedSmart, LibraryModel.shared.current != nil {
+                    LogStore.shared.log("[get-help] offer: \(title) (\(why)): not shown, another game is running")
+                    return
+                }
                 LogStore.shared.log("[get-help] offer: \(title) (\(why))")
-                shared.offer = GetHelpTarget(title: title, windowsPath: windowsPath ?? "", reason: "crash")
+                shared.offer = GetHelpTarget(title: title, windowsPath: windowsPath ?? "", reason: "crash", cause: cause,
+                                             noWindow: offerChecks && why.hasPrefix("it stopped before its window showed"))
+                if GetHelp.stoppedSmart { shared.focus = FocusGame(title: title, path: windowsPath ?? "") }
             }
         }
+    }
+
+    /// (stopped-offer-checks) The "<game> Stopped" offer: not for an installer or setup program, and
+    /// "It stopped before its window opened" when no window showed. (A leftover offer from an earlier run is
+    /// already dropped when the next game starts: sessionStarted, stopped-smart.)
+    /// env.MADEIRA_STOPPED_OFFER_CHECKS = 0 goes back to before.
+    nonisolated static let offerChecks = MadeiraConfig.flag("MADEIRA_STOPPED_OFFER_CHECKS")
+
+    /// The program's own file name says it installs or removes something (vortex-setup.exe, unins000.exe).
+    nonisolated static func isInstaller(_ windowsPath: String?) -> Bool {
+        guard let windowsPath else { return false }
+        let file = (windowsPath.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? "").lowercased()
+        return ["setup", "install", "unins", "redist", "dxsetup"].contains { file.contains($0) }
     }
 
     /// (get-help-auto) A launch error: the Dock stopped on the starting screen, a Windows
@@ -668,12 +811,17 @@ struct GetHelpOffer: ViewModifier {
                             center.open = center.offer
                             center.offer = nil
                         }
+                        // (get-help-tidy) Get Help is the bold, default button.
+                        .keyboardShortcut(PlainWords.on ? KeyboardShortcut.defaultAction : nil)
                         Button("Not Now", role: .cancel) {
                             LogStore.shared.log("[get-help] offer: not now")
                             center.offer = nil
                         }
                     } message: {
-                        Text("It closed unexpectedly. Get Help looks at what happened and tells you what to try. It takes a few seconds.")
+                        // stopped-smart's own sentence first; else (stopped-offer-checks) "before its window opened" when none showed.
+                        Text(center.offer?.cause ?? (center.offer?.noWindow == true
+                             ? L("It stopped before its window opened. Get Help looks at what happened and tells you what to try. It takes a few seconds.")
+                             : L("It closed unexpectedly. Get Help looks at what happened and tells you what to try. It takes a few seconds.")))
                     }
             }
             // (fix-check) "Did the fix work?" after the next play since Apply.
@@ -1357,7 +1505,7 @@ struct GetHelpSheet: View {
 
     enum Phase: Equatable { case consent, sending, answer(GetHelpCore.Answer), failed(String) }
     /// One screen of the walkthrough.
-    enum Page: Equatable { case step(String), apply([GetHelpCore.ConfigLine], GetHelpCore.SteamStarts?), last }
+    enum Page: Equatable { case step(String), apply([GetHelpCore.ConfigLine], GetHelpCore.SteamStarts?), last, noFix([String]) }
     @State private var phase: Phase = GetHelp.consented ? .sending : .consent
     @State private var report: String?
     /// (game-log-pick) No log has this game: no Try Again or Discord log (they would send no log).
@@ -1387,7 +1535,10 @@ struct GetHelpSheet: View {
                 .background(Color(.systemGroupedBackground))
                 .navigationTitle("Get Help").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button(phase == .consent ? L("Cancel") : L("Close")) { close() } }
+                    ToolbarItem(placement: .cancellationAction) {
+                        // (get-help-tidy) While it reads, the one button says Cancel (the second Cancel below it is gone).
+                        Button(phase == .consent || (PlainWords.on && phase == .sending) ? L("Cancel") : L("Close")) { close() }
+                    }
                 }
                 .navigationDestination(isPresented: $seeReport) { reportPage }
         }
@@ -1425,7 +1576,13 @@ struct GetHelpSheet: View {
     /// The red line: what went wrong, when Madeira showed an error.
     @ViewBuilder private var errorLine: some View {
         if let error = target.error {
-            Text(String(format: L("%@ didn't start"), target.title) + (error.isEmpty ? "" : ": " + shortError(error)))
+            Text(String(format: L("%@ didn't start"), target.title) + (error.isEmpty ? "" : ": " + shortError(PlainWords.plain(error))))
+                .font(.subheadline.weight(.semibold)).foregroundStyle(.red)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+        } else if GetHelp.stoppedSmart, let cause = target.cause {
+            // (stopped-smart) The same sentence the "<game> Stopped" alert showed.
+            Text(cause)
                 .font(.subheadline.weight(.semibold)).foregroundStyle(.red)
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
@@ -1458,7 +1615,13 @@ struct GetHelpSheet: View {
     /// (works-now) "Not what you saw?": what the player picked (sent in English), and the report before it.
     @State private var saw: String?
     @State private var firstReport: String?
-    static let sawChoices = ["It froze", "It crashed", "Black screen", "Stuck loading", "Graphics look wrong", "Low FPS", "Controls don't work", "No sound"]
+    /// (get-help-tidy) The choices a player can tap; sent to the server in English as "What the player saw: <choice>".
+    static var sawChoices: [String] {
+        PlainWords.on
+            ? ["It froze", "Stuck loading", "Black screen", "It crashed", "Controls don't work", "No sound or bad sound",
+               "Very slow or choppy", "Graphics look wrong", "Won't download or install", "Steam or sign-in problem"]
+            : ["It froze", "It crashed", "Black screen", "Stuck loading", "Graphics look wrong", "Low FPS", "Controls don't work", "No sound"]
+    }
 
     /// Sends the report again with one line on top saying what the player saw; the server reads it first.
     private func lookAgain(_ choice: String) {
@@ -1532,13 +1695,24 @@ struct GetHelpSheet: View {
                 .frame(maxWidth: .infinity)
             }
         } bottom: {
-            greyButton(L("Cancel")) { close() }
+            if !PlainWords.on { greyButton(L("Cancel")) { close() } }
         }
     }
 
     /// The answer's screens: the server's steps, an Apply screen when it sent setting lines
     /// (and the game's config is known), and the last screen.
+    /// (get-help-tidy) The answer says there is no fix yet and has nothing to apply: its steps are only things to try,
+    /// so they show once on a "No fix yet" screen, not as "Step 1 of 3".
+    private func isNoFix(_ answer: GetHelpCore.Answer) -> Bool {
+        guard PlainWords.on, answer.kind != "not_madeira", (answer.config?.lines ?? []).isEmpty, steamStarts(answer) == nil else { return false }
+        let text = (answer.answer ?? "").lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
+        return ["no fix", "no known fix", "don't have a fix", "doesn't have a fix", "do not have a fix", "not found a fix",
+                "cause is not known", "cause isn't known", "not known yet", "don't know the cause", "do not know the cause"]
+            .contains { text.contains($0) }
+    }
+
     private func pages(_ answer: GetHelpCore.Answer) -> [Page] {
+        if isNoFix(answer) { return [.noFix((answer.steps ?? []).prefix(3).map { $0 })] }
         var out = (answer.steps ?? []).prefix(3).map { Page.step($0) }
         let lines = answer.config?.lines ?? []
         let program = steamStarts(answer)
@@ -1562,7 +1736,8 @@ struct GetHelpSheet: View {
             if index == 0 {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("What happened").font(.subheadline.weight(.semibold))
-                    Text(answer.answer ?? "").font(.body)
+                    Text(PlainWords.plain(answer.answer ?? "")).font(.body)
+                    if let original = PlainWords.details(answer.answer ?? "") { PlainDetails(original: original) }
                     if answer.confidence == "low" {
                         Text("This is our best guess.").font(.footnote).foregroundStyle(.secondary)
                     }
@@ -1583,6 +1758,15 @@ struct GetHelpSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Not what you saw?").font(.subheadline.weight(.semibold))
                         Text("Tap what happened and Get Help looks again.").font(.footnote).foregroundStyle(.secondary)
+                        // (get-help-tidy) The choices wrap onto more lines instead of running off the edge.
+                        if PlainWords.on {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 8)], alignment: .leading, spacing: 8) {
+                                ForEach(Self.sawChoices, id: \.self) { choice in
+                                    Button(L(choice)) { lookAgain(choice) }
+                                        .buttonStyle(.bordered).controlSize(.small)
+                                }
+                            }
+                        } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(Self.sawChoices, id: \.self) { choice in
@@ -1591,14 +1775,21 @@ struct GetHelpSheet: View {
                                 }
                             }
                         }
+                        }
                     }
                     .padding(.bottom, 12)
                 }
             }
-            Text(String(format: L("Step %d of %d"), index + 1, all.count).uppercased())
-                .font(.subheadline.weight(.bold)).foregroundStyle(Color.accentColor)
+            // (get-help-tidy) No "Step 1 of 1" over a lone Play Again, and none on the "No fix yet" screen.
+            let bare = PlainWords.on && (all == [.last] || isNoFix(answer))
+            if !bare {
+                Text(String(format: L("Step %d of %d"), index + 1, all.count).uppercased())
+                    .font(.subheadline.weight(.bold)).foregroundStyle(Color.accentColor)
+            }
             pageText(all[index])
-            dots(all.count, index)
+            if !bare { dots(all.count, index) }
+            // Room under the text so the last line is never hidden behind the buttons.
+            if PlainWords.on { Color.clear.frame(height: 12) }
         } bottom: {
             pageButtons(all[index], answer: answer, last: index == all.count - 1)
             if index > 0 { greyButton(L("Back")) { page = index - 1 } }
@@ -1632,9 +1823,21 @@ struct GetHelpSheet: View {
                 .font(.subheadline).foregroundStyle(.secondary)
             appliedLine
         case .last:
-            Text(entry == nil ? L("Close Get Help and play the game again.") : L("Close Get Help and tap Play again."))
+            Text(target.live ? L("Close Get Help to go back to the game. If it is still stuck, tap Quit game in the menu.")
+                 : entry == nil ? L("Close Get Help and play the game again.")
+                 : (PlainWords.on ? L("Tap Play Again to try the game again.") : L("Close Get Help and tap Play again.")))
                 .font(.title.bold())
             appliedLine
+            rating
+        case .noFix(let tries):
+            // (get-help-tidy) One plain statement, then the things worth trying, with no step numbers.
+            Text("No fix yet").font(.title.bold())
+            Text("Get Help doesn't have a fix for this one yet. Try again, or ask in the Madeira Discord.")
+                .font(.title3).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !tries.isEmpty {
+                Text(L("You can still try").uppercased()).font(.subheadline.weight(.bold)).foregroundStyle(Color.accentColor).padding(.top, 8)
+                ForEach(tries, id: \.self) { Text("\u{2022} " + PlainWords.plain($0)).font(.body).fixedSize(horizontal: false, vertical: true) }
+            }
             rating
         }
     }
@@ -1705,11 +1908,14 @@ struct GetHelpSheet: View {
             } else {
                 bigButton(L("Next")) { next() }
             }
-        case .last:
-            if entry != nil { bigButton(L("Play Again")) { playAgain() } } else { bigButton(L("Done")) { close() } }
+        case .last, .noFix:
+            if entry != nil && !target.live { bigButton(L("Play Again")) { playAgain() } } else { bigButton(L("Done")) { close() } }
             DiscordLogButton(entry: entry, report: report, title: "Want to talk about it? Save copy for Discord")
-            Text("Only if you want to chat in the Madeira Discord. The team already has your logs.")
-                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            // (get-help-tidy) The first screen already says the team has the logs.
+            if !PlainWords.on {
+                Text("Only if you want to chat in the Madeira Discord. The team already has your logs.")
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
         }
     }
 
@@ -1754,7 +1960,8 @@ struct GetHelpSheet: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let made = GetHelp.reportAndRun(game: game, title: title, device: device, shown: shown)
             DispatchQueue.main.async {
-                report = made.text
+                // (get-help-froze) Said first, in English like the other "What the player saw" lines.
+                report = (target.live ? "What the player saw: It froze (Get Help was opened from the in-game menu while the game was still running and stuck; the log ends where it is now)\n\n" : "") + made.text
                 places = GetHelp.places(for: entryNow, title: title, hasRun: made.foundRun)
                 // (game-log-pick) No run of this game in any log: say so instead of sending another game's log.
                 if !made.foundRun {
@@ -1874,7 +2081,7 @@ struct GetHelpSheet: View {
             case .step: next()
             case .apply(let lines, let program):
                 if windowsPath.isEmpty || (applied != nil && applied != .failed) || apply(lines, program) != .failed { next() }
-            case .last: playAgain()
+            case .last, .noFix: if target.live { close() } else { playAgain() }
             }
         case .failed: if GetHelp.key != nil { send() } else { close() }
         case .sending: break

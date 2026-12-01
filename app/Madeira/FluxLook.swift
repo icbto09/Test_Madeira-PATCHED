@@ -121,6 +121,9 @@ struct FluxHomePage: View {
             let id = String(focus.dropFirst(2))
             if id != pickedID, games.contains(where: { $0.id == id }) { pick(id) }
         }
+        // (stopped-smart) The "<game> Stopped" box names a game: it goes on the stage behind the box.
+        .onReceive(GetHelpCenter.shared.$focus) { _ in stageStoppedGame() }
+        .onAppear { stageStoppedGame() }
         // A game that left the library (uninstalled) leaves the stage too.
         .onChange(of: games.map(\.id)) { _, ids in
             if let pickedID, !ids.contains(pickedID) { self.pickedID = nil }
@@ -132,6 +135,15 @@ struct FluxHomePage: View {
     private func tapped(_ game: LibraryReadyGame) {
         pick(game.id)
         if PadHighlight.enabled { PadHighlight.shared.move(to: game.padID, scroll: false) }
+    }
+
+    /// (stopped-smart) Puts the game of the "Stopped" box on the stage (once; the player's own pick wins after).
+    private func stageStoppedGame() {
+        guard GetHelp.stoppedSmart, let stop = GetHelpCenter.shared.focus else { return }
+        let found = games.first { $0.entry.windowsPath == stop.path && !stop.path.isEmpty } ?? games.first { $0.entry.title == stop.title }
+        guard let found else { return }
+        _ = GetHelpCenter.shared.takeFocus()
+        if found.id != pickedID { pick(found.id) }
     }
 
     private func pick(_ id: String) {

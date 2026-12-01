@@ -84,6 +84,9 @@ uint64_t IosMonoResolveRW(uint64_t HostAddr, uint64_t Size) {
     const uint64_t Base = B->aliases[i].guest_rx;
     const uint64_t Sz = B->aliases[i].size;
     const uint64_t RW = B->aliases[i].host_rw;
+    // ml-erE014: an acquire load of G2 does not keep the three loads above before it; without this fence
+    // a record torn by a concurrent update could pass G1 == G2. Seqlock reader fence (Linux smp_rmb).
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const uint32_t G2 = __atomic_load_n(&B->aliases[i].generation, __ATOMIC_ACQUIRE);
     if (G1 != G2) {
       continue; // changed under us

@@ -244,6 +244,9 @@ enum JITShortcutFile {
         get { UserDefaults.standard.string(forKey: Self.pendingKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.pendingKey) }
     }
+    /// True while "start cellular" ran and its "done" has not: Cellular Data is off on purpose,
+    /// so the network being down is not the player's situation (DockOffline).
+    var cellularOffOnPurpose: Bool { pending?.hasPrefix("done cellular") == true }
     private var waiting: ((Outcome) -> Void)?
     private var timeout: Timer?
 

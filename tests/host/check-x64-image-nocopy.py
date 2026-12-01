@@ -62,7 +62,8 @@ assert mapper.index('ios_sc_render_handler_patch( ptr, total_size, nt, sec, nt_n
 # (the comment "set the image protections" appears twice in the file; the header set_vprot is unique)
 assert mark < mapper.index('set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );'), \
     'before the section protections'
-assert mark < mapper.index('mprotect_exec(sec_addr, sec_size, prot);'), 'before the eager copy loop'
+# pp-unix-fixes (jit-exhaust) wraps this call in an if (...) that fails the mapping
+assert mark < mapper.index('mprotect_exec(sec_addr, sec_size, prot)'), 'before the eager copy loop'
 assert '[x64-image]' in mapper[mark:mark + 600], 'names the image'
 print('PASS: the mark is set after the EC ranges, before the protections, with the full guard')
 

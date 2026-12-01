@@ -605,7 +605,14 @@ enum DockOffline {
         monitor.start(queue: DispatchQueue(label: "madeira.dock-offline.path"))
     }
     /// No usable network path right now. False until the monitor has started.
-    static var networkDown: Bool { started && monitor.currentPath.status != .satisfied }
+    /// env.MADEIRA_DOCK_OFFLINE_CELLULAR_WAIT = 0 keeps the old check.
+    static let cellularWait = SteamSignIn.flag("MADEIRA_DOCK_OFFLINE_CELLULAR_WAIT", default: true)
+    static var networkDown: Bool {
+        guard started, monitor.currentPath.status != .satisfied else { return false }
+        // The JIT shortcut turned Cellular Data off and has not turned it back on yet: not really offline.
+        if cellularWait, MainActor.assumeIsolated({ JITNetworkShortcut.shared.cellularOffOnPurpose }) { return false }
+        return true
+    }
 
     private static let key = "madeiraDockOfflineVerified", accountKey = "madeiraDockOfflineAccount"
     /// When Valve's client last reported, in an online start, that it can log this

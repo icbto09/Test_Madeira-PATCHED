@@ -298,21 +298,26 @@ struct OnboardingView: View {
         }
     }
 
+    /// (onboarding-translate) The helpers take a String, which SwiftUI shows as it is: look the
+    /// words up in Localizable.xcstrings first. env.MADEIRA_ONBOARDING_TRANSLATE = 0 shows them as written.
+    private static let translates = MadeiraConfig.flag("MADEIRA_ONBOARDING_TRANSLATE")
+    private func words(_ title: String) -> String { Self.translates ? L(title) : title }
+
     private func header(_ title: String, symbol: String) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Image(systemName: symbol).font(.system(size: 44)).foregroundStyle(.tint).accessibilityHidden(true)
-            Text(title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+            Text(words(title)).font(.title.bold()).accessibilityAddTraits(.isHeader)
         }
     }
 
     private func primary(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: symbol).fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 36)
+            Label(words(title), systemImage: symbol).fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 36)
         }.buttonStyle(.borderedProminent).controlSize(.large)
     }
 
     private func secondary(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(title, action: action).frame(maxWidth: .infinity, minHeight: 44)
+        Button(words(title), action: action).frame(maxWidth: .infinity, minHeight: 44)
     }
 
     private func point(_ number: Int, _ text: LocalizedStringKey, done: Bool = false) -> some View {
@@ -426,7 +431,7 @@ struct OnboardingView: View {
 
     private var onDeviceGuide: some View {
         VStack(alignment: .leading, spacing: 18) {
-            header("Pair on this \(device)", symbol: "iphone.radiowaves.left.and.right")
+            header(String(format: words("Pair on this %@"), device), symbol: "iphone.radiowaves.left.and.right")
             VStack(alignment: .leading, spacing: 14) {
                 point(1, "Turn on Wi-Fi, then tap **Start pairing** and allow Local Network access.",
                       done: pairing.phase != .idle || pairedOnDevice)
@@ -869,8 +874,11 @@ struct SteamSettingsSection: View {
     @State private var status = SteamOnlineStatus.current
     /// Settings › Steam › Game language (SteamLanguage); "" follows the device.
     @State private var language = SteamLanguage.chosen ?? ""
+    /// Settings › Steam › Download server (SteamDownloadRegion); 0 is Automatic.
+    @State private var region = SteamDownloadRegion.chosen
     /// Settings › Steam › Downloads from PCs on this network (SteamLANSetting).
     @State private var lanOn = SteamLANSetting.enabled
+    @State private var dualNetOn = DualNetworkDownload.enabled
     /// A fixed PC address; "" finds the PC through Steam.
     @State private var lanHost = SteamLANSetting.host
 
@@ -899,12 +907,25 @@ struct SteamSettingsSection: View {
             .pickerStyle(.navigationLink)
             .onChange(of: language) { _, value in SteamLanguage.choose(value.isEmpty ? nil : value) }
             .padPicker("steam-language", $language, [""] + SteamLanguage.all.map { $0.code })
+            // (download-region-picker) Off: env.MADEIRA_DOWNLOAD_REGION_PICKER = 0.
+            if SteamDownloadRegion.enabled {
+                Picker("Download server", selection: $region) {
+                    ForEach(SteamDownloadRegion.choices(including: region), id: \.self) { Text(SteamDownloadRegion.title($0)).tag($0) }
+                }
+                .pickerStyle(.navigationLink)
+                .onChange(of: region) { _, value in SteamDownloadRegion.choose(value) }
+                .padPicker("steam-download-region", $region, SteamDownloadRegion.choices(including: region))
+            }
             // Off: no Steam Cloud checks, transfers or prompts before Play (docs/STEAM_CLOUD.md).
             if SteamOwnedLibrary.enabled {
                 Toggle("Steam Cloud saves", isOn: $cloud.on).padToggle("steam-cloud", $cloud.on)
                 Toggle("Downloads from PCs on this network", isOn: $lanOn)
                     .onChange(of: lanOn) { _, value in SteamLANSetting.enabled = value }
                     .padToggle("steam-lan", $lanOn)
+                Toggle("Use Wi-Fi and cellular together", isOn: $dualNetOn)
+                    .onChange(of: dualNetOn) { _, value in UserDefaults.standard.set(value, forKey: "dualNetworkDownload") }
+                    .padToggle("steam-dual-network", $dualNetOn)
+                Text("Downloads use mobile data as well as Wi-Fi.").font(.footnote).foregroundStyle(.secondary)
                 if lanOn {
                     LabeledContent("PC address") {
                         TextField("Automatic", text: $lanHost)
@@ -937,7 +958,7 @@ struct SteamSettingsSection: View {
         } footer: {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Status: what Steam friends see while a game runs through Madeira Dock. Offline, the default, leaves Friends off, as before: no friends list or invites in the game. Online, Away or Invisible signs in to Friends for the game the way desktop Steam's Friends window does, with the same status messages to Steam, and the Madeira menu then has a Friends page where the status can also be changed.")
-                Text("Game language: the language Steam downloads install, and the one Steam tells the game to use. A game without it gets English. Installed games keep their language until you choose Download in their page.\n\nDownloads from PCs on this network: a game's download comes first from a PC on the same network whose Steam has it installed and up to date, through Steam's local network game transfers (Steam on the PC: same account, Settings › Downloads › Game file transfer over local network on, no download or game running). Anything the PC does not have comes from Steam's servers. Madeira finds the PC through Steam and shows up in the account's devices as \"Madeira\". PC address: only when the PC is not found; its IP address on this network.\n\nMadeira keeps a Steam sign-in token in this device's Keychain, for this device only. Signing out removes it.")
+                Text("Game language: the language Steam downloads install, and the one Steam tells the game to use. A game without it gets English. Installed games keep their language until you choose Download in their page.\n\nDownload server: where Steam downloads come from. Automatic lets Steam pick the closest; choose a city if downloads are slow. It applies to the next download and is the same list of regions Steam's own cell ids use.\n\nDownloads from PCs on this network: a game's download comes first from a PC on the same network whose Steam has it installed and up to date, through Steam's local network game transfers (Steam on the PC: same account, Settings › Downloads › Game file transfer over local network on, no download or game running). Anything the PC does not have comes from Steam's servers. Madeira finds the PC through Steam and shows up in the account's devices as \"Madeira\". PC address: only when the PC is not found; its IP address on this network.\n\nMadeira keeps a Steam sign-in token in this device's Keychain, for this device only. Signing out removes it.")
             }
         }
         .confirmationDialog("Sign out of Steam?", isPresented: $confirmSignOut, titleVisibility: .visible) {

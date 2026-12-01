@@ -2744,6 +2744,27 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
                  status ? -1 : (RtlIsEcCode( native_pc ) ? 1 : 0),
                  status ? NULL : (void *)ec->Pc, status ? NULL : (void *)ec->Sp,
                  status ? 0 : (unsigned int)ec->ContextFlags );
+            /* madeira [getctx-dr-log] rev=getctx-dr-log-1, LOG ONLY (env MADEIRA_GETCTX_DR_LOG = 0 turns it off):
+             * what a caller asking for CONTEXT_DEBUG_REGISTERS receives (BO3's threads ask for their own, flags 0010001b). */
+            if (!status && (context->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS)
+            {
+                static int drl_on = -1;
+                if (drl_on < 0)
+                {
+                    UNICODE_STRING var, value;
+                    WCHAR buffer[2];
+                    RtlInitUnicodeString( &var, L"MADEIRA_GETCTX_DR_LOG" );
+                    value.Buffer = buffer;
+                    value.Length = 0;
+                    value.MaximumLength = sizeof(buffer);
+                    drl_on = !(!RtlQueryEnvironmentVariable_U( NULL, &var, &value ) &&
+                               value.Length == sizeof(WCHAR) && buffer[0] == '0');
+                }
+                if (drl_on)
+                    ERR( "[getctx-dr-log] rev=getctx-dr-log-1 #%d self=%d dr0=%p dr1=%p dr2=%p dr3=%p dr6=%p dr7=%p\n",
+                         (int)n, ios_dr_is_self( handle ), (void *)context->Dr0, (void *)context->Dr1,
+                         (void *)context->Dr2, (void *)context->Dr3, (void *)context->Dr6, (void *)context->Dr7 );
+            }
         }
     }
     ios_cmd_getctx( handle, context, cmd_want, status );   /* madeira [crashmailer-dump] */
@@ -4749,9 +4770,16 @@ static void ios_xp_exit_event( const char *why )
     if (!ios_xp_enter()) return;
     if (!InterlockedExchange( &ios_xp_exit_done, 1 ))
     {
+        ULONG_PTR main_ring = 0;
         ERR( "[crashmailer-exit-probe] exit: %s, on thread %04lx (main thread %04lx)\n", why,
              ios_cmd_tid(), ios_xp_main_teb ? HandleToULong( ios_xp_main_teb->ClientId.UniqueThread ) : 0 );
+        /* halo-mcc-exit-ring-1: ios_xp_main_teb is the first thread that read the switch, which is not always the
+         * thread that ends the game (Halo MCC: main thread 0000, exit on 0024). Keep the main-thread snapshot, and when
+         * a different thread ends the process and has a ring, snapshot that thread too (log only). */
         ios_xp_blocks( why, ios_xp_main_teb );
+        if (ios_xp_main_teb != NtCurrentTeb() &&
+            ios_cmd_read( (ULONG_PTR)NtCurrentTeb() + 0x1710, &main_ring, sizeof(main_ring) ) == sizeof(main_ring) && main_ring)
+            ios_xp_blocks( "exiting thread", NtCurrentTeb() );
     }
     ios_xp_leave();
 }
@@ -6488,7 +6516,10 @@ static NTSTATUS call_seh_handlers_impl( EXCEPTION_RECORD *rec, CONTEXT *orig_con
                 slot = seen_n++;
                 seen_code[slot] = (LONG)rec->ExceptionCode;
             }
-            if (slot >= 0 && ++seen_hits[slot] <= 4)
+            /* outputdebugstring-wide-order-1: the game's own debug text is the log we need (Halo MCC quits itself, its last
+             * lines were cut by the 4-per-code limit). OutputDebugString codes (0x40010006 / 0x4001000a) get 600 hits per
+             * run; every other code keeps 4. */
+            if (slot >= 0 && ++seen_hits[slot] <= ((rec->ExceptionCode == 0x40010006 || rec->ExceptionCode == 0x4001000a) ? 600 : 4))
             {
                 ERR( "[exc] ml811 code=%08x addr=%p flags=%x nparams=%u tid=%04x hit=%d\n",
                      (int)rec->ExceptionCode, rec->ExceptionAddress, (int)rec->ExceptionFlags,
@@ -6512,10 +6543,13 @@ static NTSTATUS call_seh_handlers_impl( EXCEPTION_RECORD *rec, CONTEXT *orig_con
                 }
                 if (rec->ExceptionCode == 0x4001000a && rec->NumberParameters >= 4)
                 {
-                    ios_exc_dump_str( "OutputDebugStringA", rec->ExceptionInformation[1],
-                                      rec->ExceptionInformation[0], 0 );
-                    ios_exc_dump_str( "OutputDebugStringW", rec->ExceptionInformation[3],
-                                      rec->ExceptionInformation[2], 1 );
+                    /* outputdebugstring-wide-order-1 (LOG ONLY): for DBG_PRINTEXCEPTION_WIDE_C the parameters are
+                     * (wide length, wide pointer, ANSI length, ANSI pointer). The old code read them the other way round,
+                     * so the text showed as "D" and "......" (Halo MCC, 0.2.101 run 3). Ntdll-level log fix only. */
+                    ios_exc_dump_str( "OutputDebugStringW", rec->ExceptionInformation[1],
+                                      rec->ExceptionInformation[0], 1 );
+                    ios_exc_dump_str( "OutputDebugStringA", rec->ExceptionInformation[3],
+                                      rec->ExceptionInformation[2], 0 );
                 }
                 /* ml812: the game's own software-report codes. Its reporter reads
                  * the single parameter as a pointer to { const WCHAR *msg; int
@@ -7180,6 +7214,29 @@ static void ccall_peek_fixup( EXCEPTION_RECORD *rec, ARM64_NT_CONTEXT *arm_ctx )
     arm_ctx->Pc = pc;
 }
 
+/* madeira ml-erE192 [guest-bytes-skip]: env.MADEIRA_EC_GUEST_BYTES_SKIP = 0 runs the probe again
+ * (default: skipped). The ml631-ml639 [guest-bytes]/[3view] probe below runs for the first 4 access
+ * violations of every process. ml948 recorded it faulting recursively inside exception dispatch
+ * (a raw read at RIP-32), and the block still reads raw: an FNV hash over 16 KB of each of three
+ * views, the LASTWRITTEN/TAIL loops and the RX/RW compare. Its job (stale or detached alias slot)
+ * is exactly when those views may be unmapped. Read once. */
+static BOOL ios_er_guest_bytes_on(void)
+{
+    static LONG mode;   /* 0 = unread, 1 = skip (default), 2 = run */
+    if (!mode)
+    {
+        UNICODE_STRING name, value;
+        WCHAR buffer[2];
+        RtlInitUnicodeString( &name, L"MADEIRA_EC_GUEST_BYTES_SKIP" );
+        value.Buffer = buffer;
+        value.Length = 0;
+        value.MaximumLength = sizeof(buffer);
+        mode = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                value.Length == sizeof(WCHAR) && buffer[0] == '0') ? 2 : 1;
+    }
+    return mode == 2;
+}
+
 static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
 {
     LONG xr_index;   /* madeira [crashmailer-dump] */
@@ -7350,7 +7407,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                     if (rec->ExceptionCode == 0xc0000005)
                     {
                         static int gb_n;
-                        if (gb_n < 4)
+                        if (gb_n < 4 && ios_er_guest_bytes_on())   /* ml-erE192 */
                         {
                             struct ios_jit_alias_probe_params pp;
                             const unsigned char *rx = (const unsigned char *)(ULONG_PTR)(grip - 32);

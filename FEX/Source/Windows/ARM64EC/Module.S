@@ -508,7 +508,7 @@ ExitFunctionSuspendResumePoint:
   add x16, x16, #:lo12:IosAliasEntries
   adrp x17, IosAliasHot
   ldr w17, [x17, #:lo12:IosAliasHot]
-  and x17, x17, #0xff   // kMaxEntries is 256 (static_assert in IosJitAlias.cpp)
+  and x17, x17, #0x3ff  // kMaxEntries is 1024 (static_assert in IosJitAlias.cpp)
   add x4, x16, x17, lsl #5
   ldr x23, [x4]         // Entry.PeBase
   sub x23, x9, x23

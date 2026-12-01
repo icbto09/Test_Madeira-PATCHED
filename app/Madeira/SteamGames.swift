@@ -306,6 +306,27 @@ enum SteamDirectStart {
         return nil
     }
 
+    /// (dock-launch-entry-fallback) The launch entry Madeira Dock asks Steam for when `choose`
+    /// found no .exe on disk: the same candidates (Windows, outside beta branches, the game
+    /// itself, ranked as in `choose`), the best one's index, whatever its program is (a .bat
+    /// is Steam's to start). nil when there is none.
+    static func dockFallbackIndex(_ options: [SteamLaunchOption]) -> UInt32? {
+        var best: (rank: Int, order: Int, index: UInt32)? = nil
+        for (order, option) in options.enumerated() {
+            let type = option.type.lowercased()
+            guard let index = option.index, option.betaKey.isEmpty, !otherKinds.contains(type),
+                  option.requiredDLC == nil || option.requiredDLC == "" || option.requiredDLC == "0",
+                  option.oslist.isEmpty || option.oslist.lowercased().contains("windows") else { continue }
+            let kind = type == "default" ? 0 : (type.isEmpty || type == "none" ? 1 : 2)
+            let arch = option.osarch == "64" ? 0 : (option.osarch.isEmpty ? 1 : 2)
+            let rank = kind * 3 + arch
+            if best == nil || rank < best!.rank || (rank == best!.rank && order < best!.order) {
+                best = (rank, order, index)
+            }
+        }
+        return best?.index
+    }
+
     /// The install folder's Windows programs for the Program picker: every .exe up to
     /// six folders deep (linked folders are not followed), at most 400, sorted.
     static func programs(in root: URL) -> [String] {
@@ -491,6 +512,9 @@ struct SteamGamesSection: View {
     @State private var freeText = ""
     @State private var addingFree = false
     @State private var freeResult: String?
+
+    /// env.MADEIRA_FREE_GAME_SHEET = 0: Add a Free Game asks in an alert again, as in 0.2.180. Read once.
+    static let freeSheet = MadeiraConfig.flag("MADEIRA_FREE_GAME_SHEET")
 
     /// MADEIRA_LIBRARY_COLLAPSE=0: the section titles do not collapse.
     /// (new-look) Never in the new look: a store's page always shows its games.
@@ -692,7 +716,24 @@ struct SteamGamesSection: View {
             LibraryStoreSheets.shared.steamGame = nil
             selected = SteamGameSelection(id: game.id)
         }
-        .alert(L("Add a Free Game"), isPresented: $askingFree) {
+        // Add a Free Game: Apple's form sheet (Cancel and Add in the bar, the field in a grouped row).
+        // The old alert put a text field in a glass popup that overflowed on iOS 27 (Cameron, Nov 28).
+        // env.MADEIRA_FREE_GAME_SHEET = 0 brings the alert back.
+        .sheet(isPresented: Binding(get: { askingFree && Self.freeSheet }, set: { askingFree = $0 })) {
+            FreeGameSheet(text: $freeText) { text in
+                guard !addingFree else { return }
+                askingFree = false
+                addingFree = true
+                Task { @MainActor in
+                    let answer = await steam.addFreeGame(text)
+                    // Let the sheet finish closing first: an alert shown while it dismisses is dropped.
+                    try? await Task.sleep(for: .milliseconds(500))
+                    freeResult = answer
+                    addingFree = false
+                }
+            }
+        }
+        .alert(L("Add a Free Game"), isPresented: Binding(get: { askingFree && !Self.freeSheet }, set: { askingFree = $0 })) {
             TextField(L("App ID or store link"), text: $freeText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -757,6 +798,42 @@ struct SteamGamesSection: View {
         } else {
             selected = SteamGameSelection(id: item.id)
         }
+    }
+}
+
+/// Add a Free Game's question: Apple's form in a medium sheet. The field sits in a grouped row with
+/// the explanation under it; Cancel and Add are in the navigation bar, so nothing lines up by hand.
+struct FreeGameSheet: View {
+    @Binding var text: String
+    let add: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(L("App ID or store link"), text: $text)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(.done)
+                        .focused($focused)
+                        .onSubmit { if !trimmed.isEmpty { add(text) } }
+                } footer: {
+                    Text(L("A free-to-play Steam game you have never added, such as Team Fortress 2 (440). Steam adds it to your account."))
+                }
+            }
+            .navigationTitle(L("Add a Free Game"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L("Cancel")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button(L("Add")) { add(text) }.disabled(trimmed.isEmpty) }
+            }
+        }
+        .presentationDetents([.medium])
+        .padSheet()
+        .task { try? await Task.sleep(for: .milliseconds(250)); focused = true }
     }
 }
 
@@ -1288,6 +1365,8 @@ struct SteamGameSheet: View {
     @ObservedObject private var games = SteamGamesModel.shared
     @Environment(\.dismiss) private var dismiss
     @State private var freeSpace: Int64?
+    /// (sheet-update) Update was pressed in this sheet.
+    @State private var updateTried = false
     @State private var partial = false
     /// False until the partial-download check has answered (it runs off the main thread).
     @State private var partialKnown = false
@@ -1364,7 +1443,7 @@ struct SteamGameSheet: View {
                                 if RunBadge.enabled {
                                     let runEntry = runBadgeEntry(item.name)
                                     RunStatusPill(entry: runEntry, padID: "ss-run-status", pad: false) { runWhy = true }
-                                        .sheet(isPresented: $runWhy) { RunStatusWhySheet(entry: runEntry) }
+                                        .sheet(isPresented: Self.whyTop ? .constant(false) : $runWhy) { RunStatusWhySheet(entry: runEntry) }
                                 }
                                 primaryAction(item)
                                     .disabled(steam.retargeting.contains(appID))
@@ -1456,7 +1535,17 @@ struct SteamGameSheet: View {
                 Button("Keep downloading", role: .cancel) {}
             }
         }
+        // (why-sheet-top) Presented from the sheet itself, not from inside its first row.
+        .sheet(isPresented: Self.whyTop ? $runWhy : .constant(false)) { RunStatusWhySheet(entry: runBadgeEntry(item?.name ?? "")) }
     }
+
+    /// (why-sheet-top, Nov 25 2026) "Why this rating" over this sheet hung off the rating pill inside
+    /// the Form's first row. While another game downloaded, that row was rebuilt with every progress
+    /// update, and the why sheet closed and reopened about 20 times in 2 s (Cameron's 0.2.100 iPad log,
+    /// 21:45:15.49 to 21:45:17.29: "layer sheet closed" / "layer sheet opened" / "why sheet: Schedule I"
+    /// over and over, cause from the log's timing, not proven). It is now attached to the sheet's
+    /// NavigationStack, outside the list. env.MADEIRA_WHY_SHEET_TOP = 0: on the pill, as 0.2.100.
+    static let whyTop = MadeiraConfig.flag("MADEIRA_WHY_SHEET_TOP")
 
     /// (install-on-retarget) Install on, also while a download is stuck on an unplugged drive (Cameron,
     /// Nov 22: Fallout 4 failed with "steam is not connected" and the row was gone, because only
@@ -1527,10 +1616,57 @@ struct SteamGameSheet: View {
         return capital.lowercased().hasSuffix("drive") ? capital : capital + " " + L("drive")
     }
 
-    static let downloadNote = "Games download directly from Steam with your account, to this iPhone or to the drive picked under Install on. You can leave Madeira while it downloads: on iOS 26 and later iOS shows the download's progress and keeps it going; on earlier versions it pauses after a short while and continues when you return. A download pauses while a game is running and continues afterwards."
+    static let downloadNote = "Games download directly from Steam with your account, to this device or to the drive picked under Install on. You can leave Madeira while it downloads: on iOS 26 and later iOS shows the download's progress and keeps it going; on earlier versions it pauses after a short while and continues when you return. A download pauses while a game is running and continues afterwards."
+
+    /// (sheet-update) An installed game Madeira manages that Steam lists as not fully installed (Steam
+    /// wants an update: the Store list's "Update"), or that has a newer build on Steam (the game page's
+    /// "Update available — download"): the sheet's main button is Update, with Open under it.
+    /// Cameron, Nov 24 2026 (0.2.100 iPad): the Store list said "Update" for CS2, its sheet offered only
+    /// Open and Done, and he closed it with nothing started (log 21:41:15 tap on the bar's Done).
+    /// env.MADEIRA_SHEET_UPDATE = 0: Open only, as in 0.2.100. Read once.
+    static let sheetUpdate = MadeiraConfig.flag("MADEIRA_SHEET_UPDATE")
+    private func updateOffered(_ installed: DockGame) -> Bool {
+        guard Self.sheetUpdate, SteamOwnedLibrary.enabled, steam.downloads[appID] == nil,
+              SteamInstallPaths.isManaged(library: installed.library) else { return false }
+        return !installed.installed
+            || steam.updateAvailable(appID: appID, installedBuild: games.builds[appID], installedBranch: games.branches[appID])
+    }
+    /// (sheet-update) An installed game's update is downloading: the main button is Pause or Resume
+    /// (as for a first install), not Open, so the press visibly did something.
+    private var updating: Bool { Self.sheetUpdate && steam.downloads[appID] != nil }
+    /// Update pressed in this sheet: an error shown under it is this press's, never an older one.
+    private func startUpdate() {
+        updateTried = true
+        steam.error = nil
+        LogStore.shared.log("[steam-sheet] update \(appID) from the sheet")
+        steam.install(appID)
+    }
 
     @ViewBuilder private func primaryAction(_ item: SteamGamesRules.Item) -> some View {
-        if let installed = item.installed {
+        if let installed = item.installed, updateOffered(installed) {
+            VStack(alignment: .leading, spacing: 8) {
+                Button { startUpdate() } label: { steamActionLabel("Update", symbol: "arrow.down.circle.fill") }
+                .buttonStyle(.borderedProminent)
+                .disabled(!steam.signedIn)
+                Button {
+                    let entry = LibraryModel.shared.steamEntry(installed, title: item.name)
+                    dismiss(); open(entry)
+                } label: { steamActionLabel("Open", symbol: "play.fill") }
+                .buttonStyle(.bordered)
+                // A on the sheet is Update; Open is its own controller item under it.
+                .padItem("ss-open", capsule: true) {
+                    let entry = LibraryModel.shared.steamEntry(installed, title: item.name)
+                    dismiss(); open(entry)
+                }
+                if !steam.signedIn {
+                    Text("Sign in to Steam to download the update.").font(.caption).foregroundStyle(.secondary)
+                }
+                if updateTried, let error = steam.error {
+                    // Why the update did not start (no room, a file operation running...), in the sheet itself.
+                    Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } else if let installed = item.installed, !updating {
             // The download finished (or Steam's client installed the game): its Game details page.
             Button {
                 let entry = LibraryModel.shared.steamEntry(installed, title: item.name)
@@ -1567,7 +1703,10 @@ struct SteamGameSheet: View {
     private func primaryPress(_ item: SteamGamesRules.Item) -> (() -> Void)? {
         // (install-on-retarget) Nothing while the download's parts move (the button is greyed too).
         if SteamOwnedLibrary.retargetEnabled, steam.retargeting.contains(appID) { return nil }
-        if let installed = item.installed {
+        if let installed = item.installed, updateOffered(installed) {
+            return steam.signedIn ? { startUpdate() } : nil
+        }
+        if let installed = item.installed, !updating {
             // The download finished (or Steam's client installed the game): its Game details page.
             return { let entry = LibraryModel.shared.steamEntry(installed, title: item.name); dismiss(); open(entry) }
         } else if let download = steam.downloads[appID] {

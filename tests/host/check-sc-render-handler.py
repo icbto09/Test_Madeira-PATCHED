@@ -71,7 +71,8 @@ mapper = function(native, 'static NTSTATUS map_image_into_view(')
 call = mapper.index('ios_sc_render_handler_patch( ptr, total_size, nt, sec, nt_name );')
 assert mapper.index('rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );') < call, \
     'the patch runs after relocation'
-assert call < mapper.index('mprotect_exec(sec_addr, sec_size, prot);'), 'before the eager JIT-pool copy'
+# pp-unix-fixes (jit-exhaust) wraps this call in an if (...) that fails the mapping
+assert call < mapper.index('mprotect_exec(sec_addr, sec_size, prot)'), 'before the eager JIT-pool copy'
 # the per-section protection pass that first marks exec pages comes after the call too
 assert call < mapper.index('set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot )'), \
     'before the section protections'

@@ -42,6 +42,19 @@
 #include <time.h>
 #include <AudioToolbox/AudioToolbox.h>
 
+/* Madeira: env.MADEIRA_PP_OFF = all or a comma list; "audio-nan" turns the NaN-to-silence guard off. */
+static int pp_audio_nan_slow(void)
+{
+    const char *e = getenv("MADEIRA_PP_OFF"), *p;
+    size_t n = strlen("audio-nan");
+    if (!e) return 1;
+    if (!strcmp(e, "all")) return 0;
+    for (p = e; (p = strstr(p, "audio-nan")); p += n)
+        if ((p == e || p[-1] == ',') && (p[n] == ',' || !p[n])) return 0;
+    return 1;
+}
+static int g_pp_audio_nan_on = 1;   /* set once by pp_audio_nan_init at the first stream create */
+
 /* Struct/enum mirrors from wine/dlls/mmdevapi/unixlib.h. Repeating the
  * essential layout here avoids include-path drama with Wine's COM
  * headers, which pull in <objbase.h>/<audioclient.h>. We only need the
@@ -801,6 +814,10 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
                 memcpy(&i32, fr + (size_t)c * 4, 4);
                 v = (float)i32 * (1.0f / 2147483648.0f);
             }
+            /* Playport (Kao953 fork, audio 0291): a NaN or infinity from a game's mixer would
+             * pass the full-scale clamp below (every comparison with NaN is false) and reach
+             * the speaker as noise; make it silence. env.MADEIRA_PP_OFF = audio-nan or all. */
+            if (g_pp_audio_nan_on && !(v >= -1.0e9f && v <= 1.0e9f)) v = 0.0f;
             l += v * s->mix_gain[c][0];
             r += v * s->mix_gain[c][1];
         }
@@ -871,7 +888,8 @@ static OSStatus ios_audio_render_cb(void *refcon, AudioUnitRenderActionFlags *fl
     /* Summing independent clients can exceed full scale; clamp rather than
      * letting it wrap into noise. */
     for (k = 0; k < total; k++) {
-        if (out[k] > 1.0f) { out[k] = 1.0f; clamped++; }
+        if (g_pp_audio_nan_on && !(out[k] == out[k])) { out[k] = 0.0f; clamped++; }   /* NaN -> silence (Playport audio 0291) */
+        else if (out[k] > 1.0f) { out[k] = 1.0f; clamped++; }
         else if (out[k] < -1.0f) { out[k] = -1.0f; clamped++; }
     }
     if (clamped) atomic_fetch_add_explicit(&g_dev.clamped, clamped, memory_order_relaxed);
@@ -1533,6 +1551,7 @@ static int ios_audio_is_spatial_probe(const struct is_format_supported_params *p
 }
 
 static NTSTATUS ios_create_stream(void *args) {
+    { static int pp_done; if (!pp_done) { pp_done = 1; g_pp_audio_nan_on = pp_audio_nan_slow(); } }
     LOG_FN_CALL(4, "create_stream");
     struct create_stream_params *p = args;
     uint64_t dur_frames;

@@ -557,6 +557,7 @@ struct ios_evt_stats
 {
     unsigned int n_create, n_set, n_reset, n_pulse;
     unsigned int n_wait_begin, n_wait_end, n_wait_timeout, n_wait_success;
+    unsigned int n_wake;      /* ml-erE046: MADEIRA_EVENT_OP_WAKE (a client fast set) */
     unsigned int last_set_tid, last_set_seq;
     unsigned int last_reset_tid, last_reset_seq;
     unsigned int ring_pos, ring_wrapped;
@@ -674,9 +675,11 @@ struct ios_evt_rec
     signed char   state;      /* signalled state BEFORE the op, -1 unknown */
 };
 enum ios_evt_op { IOS_EVT_CREATE = 0, IOS_EVT_SET, IOS_EVT_RESET, IOS_EVT_PULSE,
-                  IOS_EVT_DUP, IOS_EVT_CLOSE, IOS_EVT_WAIT_BEGIN, IOS_EVT_WAIT_END };
+                  IOS_EVT_DUP, IOS_EVT_CLOSE, IOS_EVT_WAIT_BEGIN, IOS_EVT_WAIT_END,
+                  IOS_EVT_WAKE /* ml-erE046 */ };
 static const char * const ios_evt_op_name[] = { "create", "SET", "reset", "pulse", "dup", "close",
-                                                "wait-begin", "wait-end" };
+                                                "wait-begin", "wait-end", "client-SET-wake" };
+#define IOS_EVT_OP_N (sizeof(ios_evt_op_name) / sizeof(ios_evt_op_name[0]))
 
 static struct ios_evt_rec ios_evt_ring[IOS_EVT_RING_N];
 static unsigned int ios_evt_pos, ios_evt_seq, ios_evt_wrapped;
@@ -725,6 +728,7 @@ static void ios_evt_stat( struct event *event, int op, unsigned int status, unsi
     case IOS_EVT_SET:        st->n_set++;   st->last_set_tid = tid;   st->last_set_seq = seq;   break;
     case IOS_EVT_RESET:      st->n_reset++; st->last_reset_tid = tid; st->last_reset_seq = seq; break;
     case IOS_EVT_PULSE:      st->n_pulse++; break;
+    case IOS_EVT_WAKE:       st->n_wake++; break;   /* ml-erE046 */
     case IOS_EVT_WAIT_BEGIN: st->n_wait_begin++; break;
     case IOS_EVT_WAIT_END:
         st->n_wait_end++;
@@ -776,7 +780,7 @@ int ios_evt_dump_for( void *obj )
         if (!r->seq || r->obj != obj) continue;
         fprintf( stderr, "[evt-hist] obj=%p sync=%p seq=%u tid=%04x %s state_before=%d\n",
                  r->obj, r->sync, r->seq, r->tid,
-                 r->op < 6 ? ios_evt_op_name[r->op] : "?", r->state );
+                 r->op < IOS_EVT_OP_N ? ios_evt_op_name[r->op] : "?", r->state );
         n++;
     }
     /* ml807: lifetime counters FIRST -- these cannot wrap, so they answer
@@ -784,15 +788,41 @@ int ios_evt_dump_for( void *obj )
     if (((struct object *)obj)->ops == &event_ops)
     {
         struct ios_evt_stats *st = &((struct event *)obj)->ios;
+        struct object *sync = ((struct event *)obj)->sync;
         unsigned int k, shown = 0;
+        /* ml-erE046: only server-side sets are counted. A fastsync cell event
+         * can be set by a client with no server request at all (and with
+         * MADEIRA_EVENT_OP_WAKE when a server waiter is queued, counted as
+         * wake= below); a madsync (inproc) event is set straight in the kernel.
+         * For those "never set" is not something the server can know. */
+        int cell = -1, client_sets;
+#ifdef WINE_IOS
+        if (sync && sync->ops == &event_sync_ops) cell = ((struct event_sync *)sync)->cell;
+#endif
+        client_sets = sync && (sync->ops != &event_sync_ops || cell >= 0);
 
-        fprintf( stderr, "[evt-life] obj=%p create=%u SET=%u reset=%u pulse=%u | "
+        fprintf( stderr, "[evt-life] obj=%p create=%u SET=%u reset=%u pulse=%u wake=%u | "
                          "wait begin=%u end=%u timeout=%u success=%u | "
                          "last_set tid=%04x seq=%u | last_reset tid=%04x seq=%u%s\n",
-                 obj, st->n_create, st->n_set, st->n_reset, st->n_pulse,
+                 obj, st->n_create, st->n_set, st->n_reset, st->n_pulse, st->n_wake,
                  st->n_wait_begin, st->n_wait_end, st->n_wait_timeout, st->n_wait_success,
                  st->last_set_tid, st->last_set_seq, st->last_reset_tid, st->last_reset_seq,
-                 st->n_set ? "" : "   <-- NEVER SET BY ANYONE, for the whole life of this object" );
+                 st->n_set || st->n_wake ? ""
+                 : client_sets ? "   <-- no SERVER-side set recorded; a client can set this object without the server, and such sets are NOT counted"
+                 : "   <-- NEVER SET BY ANYONE, for the whole life of this object" );
+#ifdef WINE_IOS
+        if (cell >= 0)
+        {
+            uint64_t sg = __atomic_load_n( &madeira_sync_cells[cell].sg, __ATOMIC_SEQ_CST );
+            fprintf( stderr, "[evt-life]   fastsync cell=%d gen=%u state=%d signaled-now=%d srv_waiters=%u\n",
+                     cell, (unsigned int)MADEIRA_SG_GEN( sg ), (int)MADEIRA_SG_STATE( sg ),
+                     event_sync_state( (struct event_sync *)sync ),
+                     (unsigned int)__atomic_load_n( &madeira_sync_cells[cell].srv_waiters, __ATOMIC_SEQ_CST ) );
+        }
+        else
+#endif
+        if (client_sets)
+            fprintf( stderr, "[evt-life]   inproc (madsync) sync: client sets go to the kernel, not the server\n" );
 
         for (k = 0; k < IOS_EVT_OBJ_RING; k++)
         {
@@ -801,7 +831,7 @@ int ios_evt_dump_for( void *obj )
             if (!rec->seq) continue;
             fprintf( stderr, "[evt-life]   seq=%u tid=%04x %s status=%08x\n",
                      rec->seq, rec->tid,
-                     rec->op < 8 ? ios_evt_op_name[rec->op] : "?", rec->status );
+                     rec->op < IOS_EVT_OP_N ? ios_evt_op_name[rec->op] : "?", rec->status );
             shown++;
         }
         if (shown && st->ring_wrapped)
@@ -1081,6 +1111,7 @@ DECL_HANDLER(event_op)
     case MADEIRA_EVENT_OP_WAKE:
         /* ml962: the cell is already authoritative, only the server's own
          * queue still has to look at it.  See madeira_event_sync_wake_queue(). */
+        ios_evt_record( event, event->sync, IOS_EVT_WAKE, -1 );   /* ml-erE046 */
         madeira_event_sync_wake_queue( event->sync );
         break;
 #endif

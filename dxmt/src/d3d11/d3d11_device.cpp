@@ -1,3 +1,5 @@
+#include <atomic>
+#include <cstdlib>
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
 #include "util_mullion_fix.hpp"
@@ -125,6 +127,21 @@ void BCCensusDump(const char *why) {
       " CopyResource=", g_bc_op_copyres, " CopySubresourceRegion=", g_bc_op_copyregion,
       " Map=", g_bc_op_map);
   ERR("[bc-census] ml653   TOTAL logical BC bytes = ", (grand >> 10), "KB");
+}
+
+
+/* Madeira diagnostic (log only, off by default): DXMT_D11_TEX_TRACE=1 logs the first
+ * 400 shader-readable 2D texture creates ("[d11-tex-trace] create ..."): DXGI format,
+ * size, mips, usage, bind flags, whether initial data was passed. Added for BO2's
+ * missing menu/HUD text, to see which format and usage the font texture uses and
+ * whether it is filled at creation or by UpdateSubresource afterwards (see the
+ * "[d11-tex-trace] update" lines in d3d11_context_impl.cpp). Off: leave it unset or 0. */
+inline bool D11TexTraceOn() {
+  static const bool v = [] {
+    const char *e = std::getenv("DXMT_D11_TEX_TRACE");
+    return e && e[0] && e[0] != '0';
+  }();
+  return v;
 }
 
 void BCCensusRecord(const D3D11_TEXTURE2D_DESC1 *d, const D3D11_SUBRESOURCE_DATA *data) {
@@ -1021,6 +1038,14 @@ public:
       return E_INVALIDARG; // not supported yet
 
     BCCensusRecord(pDesc, pInitialData);   /* ml652: read-only, no behaviour change */
+    if (D11TexTraceOn() && (pDesc->BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+      static std::atomic<uint32_t> n{0};
+      if (n.fetch_add(1) < 400)
+        ERR("[d11-tex-trace] create ", pDesc->Width, "x", pDesc->Height, " mips=", pDesc->MipLevels,
+            " arr=", pDesc->ArraySize, " fmt=", (uint32_t)pDesc->Format, " usage=", (uint32_t)pDesc->Usage,
+            " bind=", (uint32_t)pDesc->BindFlags, " cpu=", (uint32_t)pDesc->CPUAccessFlags,
+            " data=", pInitialData ? 1 : 0);
+    }
 
     try {
       switch (pDesc->Usage) {
@@ -1158,6 +1183,22 @@ public:
     }
     case D3D11_QUERY_PIPELINE_STATISTICS: {
       *ppQuery = ref(new MTLD3D11DummyQuery<D3D11_QUERY_DATA_PIPELINE_STATISTICS>(this, pQueryDesc));
+      return S_OK;
+    }
+    case D3D11_QUERY_SO_STATISTICS: // ml-erE149 (upstream 3Shain/dxmt 8c92822)
+    case D3D11_QUERY_SO_STATISTICS_STREAM0:
+    case D3D11_QUERY_SO_STATISTICS_STREAM1:
+    case D3D11_QUERY_SO_STATISTICS_STREAM2:
+    case D3D11_QUERY_SO_STATISTICS_STREAM3: {
+      // ml-erE149: no stream-output counters on Metal; answer with zeros like
+      // PIPELINE_STATISTICS instead of E_NOTIMPL. env.MADEIRA_DXMT_SO_QUERY = 0
+      // restores the old E_NOTIMPL.
+      static const bool so_query = env::getEnvVar("MADEIRA_DXMT_SO_QUERY") != "0";
+      if (!so_query) {
+        ERR("CreateQuery1: query type not implemented: ", pQueryDesc->Query);
+        return E_NOTIMPL;
+      }
+      *ppQuery = ref(new MTLD3D11DummyQuery<D3D11_QUERY_DATA_SO_STATISTICS>(this, pQueryDesc));
       return S_OK;
     }
     default:
@@ -1477,7 +1518,18 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE EnqueueSetEvent(HANDLE hEvent) override {
-    return E_FAIL;
+    // Ported from gamesir-labs/dxmt 0405de7043 (xiaoyi1212, LGPL-2.1+):
+    // signal hEvent once the GPU work queued so far has finished, through
+    // the immediate context's Flush1 (same path as ID3D11DeviceContext3::Flush1).
+    // Chromium/CEF GPU processes treat a failure here as an unusable device.
+    // Off: MADEIRA_DXMT_ENQUEUE_SETEVENT=0 (old: always E_FAIL).
+    static const bool enqueue_fix = env::getEnvVar("MADEIRA_DXMT_ENQUEUE_SETEVENT") != "0";
+    if (!enqueue_fix)
+      return E_FAIL;
+    if (!hEvent)
+      return E_INVALIDARG;
+    d3d11_device_.GetImmediateContextPrivate()->Flush1(D3D11_CONTEXT_TYPE_ALL, hEvent);
+    return S_OK;
   }
 
   void STDMETHODCALLTYPE Trim() override { WARN("DXGIDevice3::Trim: no-op"); };

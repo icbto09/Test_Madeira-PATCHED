@@ -20,6 +20,7 @@
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/DualMap.h>
+#include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Core/X86Enums.h>
@@ -859,6 +860,14 @@ void Dispatcher::EmitDispatcher() {
       // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
       // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
       ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+      // MADEIRA [tf-syscall-l1] rev=tf-syscall-l1-1. Port of upstream FEX 26d8ec55fc (k33bs, MIT, Nov 9 2026):
+      // TF may be set (a single-stepped SYSCALL). An L1 hit would jump into a block compiled without the
+      // per-instruction single-step trap, so the trap would land instructions late. The loop top checks TF and
+      // compiles single-step blocks. Off: MADEIRA_FEX_TF_SYSCALL_L1=0.
+      if (IosTfSyscallL1Enabled()) {
+        ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+        (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+      }
       ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
       // Calculate (tmp1 + ((ripreg & L1_SET_MASK) << ilog2(set size))) for the address
@@ -874,8 +883,11 @@ void Dispatcher::EmitDispatcher() {
         sub(TMP1, TMP1, TMP3);
         if (LastWay) {
           (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+          // MADEIRA [l1-null-guard]: an empty entry ({0, 0}) matches RIP 0; never branch to host 0.
+          if (IosL1NullGuardEnabled()) (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &LoopTop);
         } else {
           (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NextWay);
+          if (IosL1NullGuardEnabled()) (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &NextWay);
         }
         br(TMP2);
         if (!LastWay) {
@@ -919,6 +931,9 @@ void Dispatcher::EmitDispatcher() {
   EmitF64Log2Constants(Log2C);
   EmitF64FPREM();
   EmitF64FPREM1();
+#ifdef FEX_IOS_HOST
+  EmitSplitAtomicHandler();
+#endif
 
   // Interpreter fallbacks
   {
@@ -1124,6 +1139,70 @@ void Dispatcher::ExecuteJITCallback(FEXCore::Core::CpuStateFrame* Frame, uint64_
   Simulator.RunFrom(reinterpret_cast< const vixl::aarch64::Instruction*>(CallbackPtr));
 }
 
+#endif
+
+#ifdef FEX_IOS_HOST
+// PLA-244: the out-of-line half of a split atomic (Arm64JITCore::EmitSplitAwareAtomic).
+//
+// Entered by `blr` with the caller's lr pushed at [sp] and lr pointing two instructions before the
+// atomic it did not issue. Saves x0-x30, sp, q0-q31 and NZCV, so every register the JIT holds,
+// static or dynamic, survives the C call; the saved x0-x31 are the GPR array the unaligned-access
+// helpers decode the atomic's registers against, and the atomic's result is written back into it.
+void Dispatcher::EmitSplitAtomicHandler() {
+  SplitAtomicHandlerAddress = GetCursorAddress<uint64_t>();
+
+  // NZCV and lr first, then x0-x31, then q0-q31: every offset in range of its stp/ldp.
+  constexpr uint32_t MiscOffset = 0;
+  constexpr uint32_t GPROffset = 16;
+  constexpr uint32_t FPROffset = GPROffset + 32 * 8;
+  constexpr uint32_t FrameSize = FPROffset + 32 * 16;
+  static_assert(FrameSize % 16 == 0 && FPROffset % 16 == 0);
+
+  ARMEmitter::ForwardLabel l_Handler;
+
+  sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, FrameSize);
+  for (uint32_t i = 0; i < 30; i += 2) {
+    stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XRegister(i), ARMEmitter::XRegister(i + 1), ARMEmitter::Reg::rsp, GPROffset + i * 8);
+  }
+  // x30 is the caller's, pushed before its blr; slot 31 holds the caller's sp.
+  ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, FrameSize);
+  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, ARMEmitter::Reg::rsp, FrameSize + 16);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x0, ARMEmitter::XReg::x1, ARMEmitter::Reg::rsp, GPROffset + 30 * 8);
+  for (uint32_t i = 0; i < 32; i += 2) {
+    stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QRegister(i), ARMEmitter::QRegister(i + 1), ARMEmitter::Reg::rsp, FPROffset + i * 16);
+  }
+  mrs(ARMEmitter::XReg::x0, ARMEmitter::SystemRegister::NZCV);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x0, ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, MiscOffset);
+
+  // HandleSplitAtomicFromJIT(GPRs, the atomic's pc, Frame)
+  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::rsp, GPROffset);
+  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, ARMEmitter::Reg::r30, 8);
+  mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, STATE);
+  ldr(ARMEmitter::XReg::x3, &l_Handler);
+  if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+    GenerateIndirectRuntimeCall<void, uint64_t, uint64_t, uint64_t>(ARMEmitter::Reg::r3);
+  } else {
+    blr(ARMEmitter::Reg::r3);
+  }
+
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x0, ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, MiscOffset);
+  msr(ARMEmitter::SystemRegister::NZCV, ARMEmitter::XReg::x0);
+  for (uint32_t i = 0; i < 32; i += 2) {
+    ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QRegister(i), ARMEmitter::QRegister(i + 1), ARMEmitter::Reg::rsp, FPROffset + i * 16);
+  }
+  // The atomic's result may be x30: hand it back through the caller's slot.
+  ldr(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, GPROffset + 30 * 8);
+  str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, FrameSize);
+  for (uint32_t i = 0; i < 30; i += 2) {
+    ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XRegister(i), ARMEmitter::XRegister(i + 1), ARMEmitter::Reg::rsp, GPROffset + i * 8);
+  }
+  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, FrameSize);
+  ret();
+
+  Align(8);
+  (void)Bind(&l_Handler);
+  dc64(reinterpret_cast<uint64_t>(&FEXCore::ArchHelpers::Arm64::HandleSplitAtomicFromJIT));
+}
 #endif
 
 void Dispatcher::EmitI32ToExtF80() {
@@ -3127,6 +3206,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.F64FYL2XP1Handler = F64FYL2XP1HandlerAddress;
     Ptrs.F64FPREMHandler = F64FPREMHandlerAddress;
     Ptrs.F64FPREM1Handler = F64FPREM1HandlerAddress;
+    Ptrs.SplitAtomicHandler = SplitAtomicHandlerAddress;
 
     // Fill in the fallback handlers
     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);

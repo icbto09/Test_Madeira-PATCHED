@@ -27,6 +27,7 @@ esac
 case "${1:-}" in
   windows)
     echo "runtime windows: initializing source dependencies"
+    . "$ROOT/tools/build/rpmalloc-mirror.sh"
     git -C "$ROOT" submodule update --init --recursive wine dxmt FEX
     echo "runtime windows: checking Metal toolchain"
     xcodebuild -downloadComponent MetalToolchain

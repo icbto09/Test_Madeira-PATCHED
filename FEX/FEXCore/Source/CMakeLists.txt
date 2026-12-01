@@ -140,6 +140,15 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   list(APPEND LIBS atomic)
 endif()
 
+# On an iOS host every split lock is completed in-process by the unaligned
+# access handler, whose split path is two CAS loops that can tear under
+# contention and lose an update. Serialise them there by default.
+if (FEX_IOS_HOST_BUILD)
+  set(STRICT_IN_PROCESS_SPLIT_LOCKS_DEFAULT "true")
+else()
+  set(STRICT_IN_PROCESS_SPLIT_LOCKS_DEFAULT "false")
+endif()
+
 # Generate config
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/Interface/Config/Config.json.in
   ${CMAKE_BINARY_DIR}/generated/Config/Config.json)

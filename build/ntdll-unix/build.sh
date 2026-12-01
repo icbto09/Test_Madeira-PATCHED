@@ -10,6 +10,10 @@ OBJ_DIR="$BUILD_DIR/obj"
 APP_LIB="$REPO_ROOT/app/Madeira/libntdll_unix.a"
 
 mkdir -p "$OBJ_DIR"
+# ml-er1: start from an empty obj/. Every object the archive below lists is
+# compiled again in this run, so an old one can no longer stand in for a file
+# that failed, and a fresh archive drops members of sources that are gone.
+rm -f "$OBJ_DIR"/*.o "$OBJ_DIR"/*.err "$OBJ_DIR/libntdll_unix.a"
 
 # Optional Vulkan route; do not change the normal native build.
 VULKAN_FLAGS=()
@@ -314,6 +318,12 @@ echo ""
 echo "Results: $SUCCEEDED succeeded, $FAILED failed"
 if [ -n "$FAILED_FILES" ]; then
     echo "Failed:$FAILED_FILES"
+fi
+# ml-er1: a failed file must stop the build, not ship without its object.
+if [ $FAILED -gt 0 ]; then
+    echo ""
+    echo "(not linking — errors in $OBJ_DIR/<name>.err)"
+    exit 1
 fi
 
 echo ""

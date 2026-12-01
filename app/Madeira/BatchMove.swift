@@ -37,7 +37,7 @@ import SwiftUI
         let id: UUID            // the library entry
         let title: String
         let appID: Int?         // Steam App ID, nil for a game you added
-        let place: String       // "This iPhone" or the drive's name
+        let place: String       // ExternalDrives.thisDevice or the drive's name
     }
 
     /// What the confirmation shows: the games, where to, and whether the drive has room.
@@ -422,7 +422,7 @@ import SwiftUI
 
     /// Text when the target drive is no longer in the connected list (memory), else nil.
     private static func targetGone(_ target: String) -> String? {
-        guard target != "This iPhone" else { return nil }
+        guard target != ExternalDrives.thisDevice else { return nil }
         let drives = ExternalDrives.shared
         guard let folder = drives.folders.first(where: { $0.name == target }), drives.mounted[folder.id] != nil else {
             return String(format: L("%@ isn't connected. Connect it, then tap Move Remaining Games."), target)
@@ -459,7 +459,7 @@ import SwiftUI
             // went) stops the batch instead of failing every game. The check reads the drive: off the main thread.
             let place = item.place
             let gone = await Task.detached(priority: .userInitiated) { () -> String? in
-                for name in [target, place] where name != "This iPhone" && !ExternalDrives.isConnected(name) { return name }
+                for name in [target, place] where name != ExternalDrives.thisDevice && !ExternalDrives.isConnected(name) { return name }
                 return nil
             }.value
             if let gone { return .driveGone(gone) }

@@ -1873,7 +1873,10 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
     desc.desc_1_1.pParameters = irp;
     desc.desc_1_1.NumStaticSamplers = a->num_samplers;
     desc.desc_1_1.pStaticSamplers = irs;
-    desc.desc_1_1.Flags = IRRootSignatureFlagNone;
+    /* ml-erE056: only the two SM 6.6 heap-indexing bits (same values in D3D12 and
+     * MSC's ir_root_signature_flags.h); the PE side sends nothing else. */
+    desc.desc_1_1.Flags = (IRRootSignatureFlags)(a->root_flags &
+        (IRRootSignatureFlagCBVSRVUAVHeapDirectlyIndexed | IRRootSignatureFlagSamplerHeapDirectlyIndexed));
 
     rsig = g_ir.IRRootSignatureCreateFromDescriptor(&desc, &err);
     if (!rsig) {

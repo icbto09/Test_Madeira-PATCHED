@@ -994,6 +994,9 @@ private:
   // declaration order, so declared after them it was still uninitialised memory there, and a game
   // could die at start in newComputePipelineStateWithDescriptor on a garbage device.
   WMT::Device device_;
+  // Playport (dxmt 0006): queue_ too, declared before the command contexts whose constructors
+  // run through this context.
+  CommandQueue& queue_;
 
 public:
   InternalCommandLibrary &lib;
@@ -1044,7 +1047,7 @@ private:
   WMTSamplerInfo dummy_sampler_info_;
   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
   void *dummy_cbuffer_host_;
-  WMTBufferInfo dummy_cbuffer_info_;
+  WMTBufferInfo dummy_cbuffer_info_ = {};
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;
@@ -1093,8 +1096,6 @@ private:
   uint64_t barrier_index_ = 0;
 
   uint64_t intrapass_barrier_control_bits_ = 0;
-
-  CommandQueue& queue_;
 };
 
 template <>

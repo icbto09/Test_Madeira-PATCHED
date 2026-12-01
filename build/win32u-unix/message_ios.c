@@ -3450,6 +3450,29 @@ static BOOL check_internal_bits( UINT mask )
     return signaled;
 }
 
+
+/* Playport-derived fixes (pack pp-unix-fixes, credit: the Playport authors, GPL-3.0-or-later).
+ * env.MADEIRA_PP_OFF = all, or a comma list of fix names, turns them off. */
+static int pp_fix_on_slow( const char *name )
+{
+    const char *e = getenv( "MADEIRA_PP_OFF" ), *p;
+    size_t n = strlen( name );
+
+    if (!e || !*e) return 1;
+    if (!strcmp( e, "all" )) return 0;
+    for (p = e; *p; )
+    {
+        const char *q = strchr( p, ',' );
+        size_t l = q ? (size_t)(q - p) : strlen( p );
+
+        if (l == n && !strncmp( p, name, n )) return 0;
+        if (!q) break;
+        p = q + 1;
+    }
+    return 1;
+}
+#define PP_FIX_ON(name) ({ static int v_ = -1; if (v_ < 0) v_ = pp_fix_on_slow( name ); v_; })
+
 static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT changed_mask )
 {
     BOOL drained = FALSE;
@@ -3505,7 +3528,18 @@ static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT change
 #endif
         if (!skip_server) SERVER_START_REQ( set_queue_mask )
         {
+#ifdef WINE_IOS
+            /* iOS: pProcessEvents drains winios.drv's ring on any thread and
+             * no queue on iOS has a driver fd (nothing sends set_queue_fd).
+             * The server's set_queue_mask returns early when poll_events is
+             * set and the queue has no fd, without storing the masks below;
+             * a thread that then waits in MsgWaitForMultipleObjects (Wine's
+             * dinput worker) is never woken by a sent message, and its
+             * sender hangs (The Witcher 3 at quit, PLA-344). */
+            req->poll_events = PP_FIX_ON( "queue-mask" ) ? 0 : drained;   /* env.MADEIRA_PP_OFF = queue-mask */
+#else
             req->poll_events = drained;
+#endif
             req->wake_mask = wake_mask;
             req->changed_mask = changed_mask;
             wine_server_call( req );

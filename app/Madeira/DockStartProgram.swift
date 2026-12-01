@@ -20,6 +20,13 @@ import Foundation
 /// launcher that points at that folder (relative, so it survives the app container
 /// moving). Only a link Madeira made is ever removed; a real folder is never touched.
 /// Switch: env.MADEIRA_DOCK_START_UNITY_DATA = 0 (no link).
+///
+/// (dock-start-dll-links-1) A chosen program that lives in another folder than the launcher
+/// (Halo MCC: MCC/Binaries/Win64/MCC-Win64-Shipping.exe over mcclauncher.exe) cannot find its
+/// own DLLs from the launcher's folder (log: c0000135, steam_api64.dll, EOSSDK, bink2w64 ... missing).
+/// The swap then also links each ".dll" of the program's folder into the launcher's folder
+/// (relative symbolic links, never over an existing file), listed in "<launcher>.madeira-dlllinks";
+/// a restore removes exactly those links. Switch: env.MADEIRA_DOCK_START_DLL_LINKS = 0 (no links).
 enum DockStartProgram {
     /// The launcher's file while a copy of the chosen program has its name. Not an
     /// .exe, so the Program picker does not list it.
@@ -33,7 +40,49 @@ enum DockStartProgram {
     /// is a .NET launcher (no Wine Mono: exit -1); acs.exe is the game (32-bit). Ideas from a
     /// community fork; not device-tested. A program missing from the folder fails in apply()
     /// and leaves Steam's own in place, as for any choice.
-    static let recommended: [Int: String] = [252490: "RustClient.exe", 244210: "acs.exe"]
+    /// Baldur's Gate 3 (1086940): bin/bg3_dx11.exe starts the game without Larian's launcher
+    /// (LariLauncher.exe, a .NET + CefSharp program that stops at start here); Madeira Dock
+    /// reached the main menu this way on the iPad, 0.2.101 (bg3-dock-bg3dx11). Off switch: pick
+    /// "Steam's choice" in Game details > Steam (stored as the player's own choice).
+    static let recommended: [Int: String] = [252490: "RustClient.exe", 244210: "acs.exe",
+                                             1086940: "bin/bg3_dx11.exe"]
+    /// (dock-eac-offline-2) Easy Anti-Cheat games whose own game exe starts without EAC when it is started
+    /// directly (offline play only: no online matches). EAC's bootstrapper cannot run here (it asks for memory at
+    /// 0x700100000000 and up, which iOS cannot give; Halo run 4 log, DroidDeck #1197). Elden Ring (1245620):
+    /// Steam's launch entry is believed to be start_protected_game.exe (unchecked); the game is believed to be Game/eldenring.exe (the launcher's own folder, unchecked; a wrong path only makes apply() fail before touching any file). Same idea as
+    /// DroidDeck PR #1039 (reads EasyAntiCheat/Settings.json); written here without its code. Not device-tested.
+    /// Off: env.MADEIRA_DOCK_START_EAC_OFFLINE = 0, or pick Steam's own program.
+    static let eacOffline: [Int: String] = [1245620: "Game/eldenring.exe"]
+    /// (dock-eac-entry-2) Easy Anti-Cheat games whose Steam launch configuration has its own entry for the game without
+    /// EAC, started by Valve's client in the game's own folder with that entry's own arguments (Steam's "Play ... Anti-Cheat
+    /// Disabled" choice on Windows). Madeira Dock asks Valve's client for that entry instead of the default one, so Steam keeps
+    /// running and no file is swapped. Halo MCC (976730): the default entry is mcclauncher.exe (EAC: "Failed to initialize Wine
+    /// helper buffer", run 4 log); the game exe MCC/Binaries/Win64/MCC-Win64-Shipping.exe needs its own folder's DLLs (run 2:
+    /// c0000135) and quits with exit code 1 when started without Steam (run 3; cause unproven). Offline play only.
+    /// Matched by program path (case and slash direction ignored); no match = Steam's default entry, as before.
+    /// Off: env.MADEIRA_DOCK_EAC_ENTRY = 0. Not device-tested.
+    static let eacOfflineEntry: [Int: String] = [976730: "mcc/binaries/win64/mcc-win64-shipping.exe"]
+    /// Set by the app at start (MadeiraApp.init) to read env.MADEIRA_DOCK_EAC_ENTRY (Foundation-only file, see above).
+    nonisolated(unsafe) static var eacEntryEnabled: () -> Bool = { true }
+    /// The launch entry index (config.launch key) of `appID`'s no-EAC entry among `entries` (index, executable as Steam
+    /// spells it), or nil when the game has none listed, the switch is off, or no entry names that program.
+    static func eacOfflineEntryIndex(_ appID: Int, entries: [(index: UInt32?, executable: String)]) -> UInt32? {
+        guard eacEntryEnabled(), let want = eacOfflineEntry[appID] else { return nil }
+        func norm(_ path: String) -> String {
+            var p = path.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\", with: "/").lowercased()
+            while p.hasPrefix("./") { p.removeFirst(2) }
+            while p.hasPrefix("/") { p.removeFirst() }
+            return p
+        }
+        return entries.first(where: { $0.index != nil && norm($0.executable) == want })?.index
+    }
+    /// Set by the app at start (MadeiraApp.init) to read env.MADEIRA_DOCK_START_EAC_OFFLINE; this file stays
+    /// Foundation-only so the host check (tests/host/check-dock-start-program.py) compiles it alone.
+    nonisolated(unsafe) static var eacOfflineEnabled: () -> Bool = { true }
+    private static func recommendation(_ appID: Int) -> String? {
+        if let own = recommended[appID] { return own }
+        return eacOfflineEnabled() ? eacOffline[appID] : nil
+    }
     /// Stored for a recommended game when the player picks Steam's own program, so the
     /// recommendation does not come back.
     static let steamOwn = ""
@@ -43,13 +92,13 @@ enum DockStartProgram {
     /// never chose for gets its recommended program.
     static func chosen(_ appID: Int, defaults: UserDefaults = .standard) -> String? {
         let all = defaults.dictionary(forKey: key) as? [String: String]
-        guard let stored = all?[String(appID)] else { return recommended[appID] }
+        guard let stored = all?[String(appID)] else { return recommendation(appID) }
         return stored == steamOwn ? nil : stored
     }
 
     static func setChosen(_ appID: Int, _ program: String?, defaults: UserDefaults = .standard) {
         var all = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
-        all[String(appID)] = program ?? (recommended[appID] != nil ? steamOwn : nil)
+        all[String(appID)] = program ?? (recommendation(appID) != nil ? steamOwn : nil)
         defaults.set(all, forKey: key)
     }
 
@@ -68,7 +117,7 @@ enum DockStartProgram {
 
     /// Puts the chosen program (nil: none) in place of `launcher`, the program Steam's
     /// launch entry names; both are relative to `folder`, the game's install folder.
-    static func apply(launcher: String, program: String?, folder: URL, unityData: Bool = true,
+    static func apply(launcher: String, program: String?, folder: URL, dllLinks: Bool = false, unityData: Bool = true,
                       files: FileManager = .default) -> Outcome {
         guard safe(launcher) else { return .failed("Steam's launch entry \(launcher) is outside the game's folder") }
         let target = folder.appendingPathComponent(launcher)
@@ -78,6 +127,7 @@ enum DockStartProgram {
             guard swapping, let program else {
                 // No choice (or Steam's own program): the kept launcher goes back, and a
                 // data link Madeira made for a Unity copy goes with it.
+                try? removeDllLinks(for: target, files: files)
                 let unlinked = try removeDataLink(for: target, files: files)
                 guard files.fileExists(atPath: kept.path) else { return unlinked ? .restored : .unchanged }
                 if files.fileExists(atPath: target.path) { try files.removeItem(at: target) }
@@ -101,6 +151,7 @@ enum DockStartProgram {
                 }
             }
             if copied { try files.copyItem(at: source, to: target) }
+            try linkDlls(of: source, for: target, enabled: dllLinks, files: files)
             switch try linkData(of: source, for: target, enabled: unityData, files: files) {
             case .linked(let note): return .swappedUnity(note)
             case .removed: return .swapped
@@ -109,6 +160,41 @@ enum DockStartProgram {
         } catch {
             return .failed(error.localizedDescription)
         }
+    }
+
+    private static let linksSuffix = ".madeira-dlllinks"
+
+    /// Links the ".dll" files beside `source` into the folder of `target` (when the two folders differ),
+    /// skipping any name that already exists there. Earlier links of ours are removed first.
+    private static func linkDlls(of source: URL, for target: URL, enabled: Bool, files: FileManager) throws {
+        try removeDllLinks(for: target, files: files)
+        let from = source.deletingLastPathComponent().standardizedFileURL
+        let into = target.deletingLastPathComponent().standardizedFileURL
+        guard enabled, from.path != into.path else { return }
+        var made: [String] = []
+        // A failure part-way still lists the links made so far, so a restore removes them.
+        defer {
+            if !made.isEmpty { try? made.joined(separator: "\n").write(toFile: target.path + linksSuffix, atomically: true, encoding: .utf8) }
+        }
+        for name in try files.contentsOfDirectory(atPath: from.path).sorted() where name.lowercased().hasSuffix(".dll") {
+            let link = into.appendingPathComponent(name)
+            if files.fileExists(atPath: link.path) || isLink(link, files: files) { continue }
+            try files.createSymbolicLink(atPath: link.path,
+                                         withDestinationPath: relativePath(from: into, to: from.appendingPathComponent(name)))
+            made.append(name)
+        }
+    }
+
+    /// Takes out the links listed in "<launcher>.madeira-dlllinks" (only symbolic links, only plain names).
+    private static func removeDllLinks(for target: URL, files: FileManager) throws {
+        let list = target.path + linksSuffix
+        guard let text = try? String(contentsOfFile: list, encoding: .utf8) else { return }
+        let dir = target.deletingLastPathComponent()
+        for name in text.split(separator: "\n") where !name.contains("/") && !name.hasPrefix(".") {
+            let link = dir.appendingPathComponent(String(name))
+            if isLink(link, files: files) { try files.removeItem(at: link) }
+        }
+        try files.removeItem(atPath: list)
     }
 
     private enum DataLink { case none, removed, linked(String) }

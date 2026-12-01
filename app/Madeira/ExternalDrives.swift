@@ -406,15 +406,22 @@ final class ExternalDrives: ObservableObject {
     static func isConnected(_ name: String) -> Bool {
         (try? externalRoot(for: "External/" + name)) != nil
     }
+    /// (this-device-name) What the player's own device is called in place lists: This iPad on an
+    /// iPad, This iPhone on an iPhone. Read from the model identifier (utsname), so it works off
+    /// the main actor too. env.MADEIRA_THIS_DEVICE_NAME = 0 keeps This iPhone everywhere.
+    static let thisDevice: String = {
+        guard MadeiraConfig.flag("MADEIRA_THIS_DEVICE_NAME") else { return "This iPhone" }
+        return L(CompatReport.device.hasPrefix("iPad") ? "This iPad" : "This iPhone")
+    }()
     /// Places a Steam game can be installed or moved to: this device's own
     /// library and <folder>/SteamLibrary on each connected drive.
     var steamTargets: [(name: String, library: String)] {
-        [("This iPhone", SteamInstallPaths.libraryRelative)] + folders.filter { mounted[$0.id] != nil }
+        [(ExternalDrives.thisDevice, SteamInstallPaths.libraryRelative)] + folders.filter { mounted[$0.id] != nil }
             .map { ($0.name, "External/\($0.name)/SteamLibrary/steamapps") }
     }
     /// Places a non-Steam game can be moved to: drive_c/Games, or <folder>/Games.
     var gameTargets: [(name: String, root: String)] {
-        [("This iPhone", "Games")] + folders.filter { mounted[$0.id] != nil }.map { ($0.name, "External/\($0.name)/Games") }
+        [(ExternalDrives.thisDevice, "Games")] + folders.filter { mounted[$0.id] != nil }.map { ($0.name, "External/\($0.name)/Games") }
     }
 
     /// Sends Madeira's Steam downloads to this folder (nil: back to drive_c).
@@ -662,7 +669,7 @@ struct ExternalDrivesSection: View {
                     get: { drives.folders.first { $0.steamInstalls == true }?.id },
                     set: { drives.setSteamInstalls($0) })
                 Picker("Install Steam games on", selection: target) {
-                    Text("This iPhone").tag(UUID?.none)
+                    Text(L(ExternalDrives.thisDevice)).tag(UUID?.none)
                     ForEach(drives.folders) { Text($0.name).tag(UUID?.some($0.id)) }
                 }
                 .padPicker("drive-steam-target", target, [UUID?.none] + drives.folders.map { UUID?.some($0.id) })
@@ -755,9 +762,9 @@ struct ExternalDrivesSection: View {
         return parts.joined(separator: "/")
     }
 
-    /// Where a library entry is now (a drive name, or "This iPhone").
+    /// Where a library entry is now (a drive name, or ExternalDrives.thisDevice).
     static func place(_ relativePath: String) -> String {
-        ExternalDrives.driveName(library: relativePath) ?? "This iPhone"
+        ExternalDrives.driveName(library: relativePath) ?? ExternalDrives.thisDevice
     }
 
     func move(_ entry: LibraryEntry, toSteamLibrary target: String? = nil, toRoot root: String? = nil) async throws -> LibraryEntry {

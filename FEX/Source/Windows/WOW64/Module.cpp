@@ -105,6 +105,9 @@ static uint32_t IosTebTsdImportFound = 0;
  * (which belongs to libpthread). */
 extern "C" uint32_t IosTebTsdOffset;
 #endif
+// ml-erE013: jit-inval for the WOW64 module. FEXCore's switch (Core.cpp, 0 = old behaviour); this module
+// sets it in BTCpuProcessInit and InvalidateGuestCodeRange reads it for the NoFilter half.
+extern "C" uint32_t FEX_MadeiraJitInvalCheck;
 
 /* MADEIRA ml800: report-then-die for BTCpuProcessInit.
  *
@@ -571,6 +574,18 @@ static bool MadeiraWowX87Flags() {
   return On;
 }
 
+// ml-erE012: Dr0-Dr3 are GUEST addresses (the frontend compares them with the guest RIP), but the
+// InvalidationTracker takes HOST addresses and clips to the guest window, so a raw Dr value invalidated
+// nothing and an already compiled block at a new execute breakpoint never raised #DB. Read once per
+// process. MADEIRA_WOW_DR_HOST_ADDR=0 passes the raw value again (old behaviour).
+static bool MadeiraWowDrHostAddr() {
+  static const bool On = [] {
+    const char* E = getenv("MADEIRA_WOW_DR_HOST_ADDR");
+    return !(E && E[0] == '0' && E[1] == '\0');
+  }();
+  return On;
+}
+
 void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread, uint64_t WowTEB, WOW64_CONTEXT* Context) {
   auto& State = Thread->CurrentFrame->State;
 
@@ -633,42 +648,44 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread, uint64_
 
   if (Dr0Changed || Dr1Changed || Dr2Changed || Dr3Changed) {
     std::scoped_lock Lock(ThreadCreationMutex);
+    // ml-erE012: guest -> host for the tracker (see MadeiraWowDrHostAddr).
+    const auto DrAddr = [](uint64_t Guest) { return MadeiraWowDrHostAddr() ? GuestWindow::ToHost(Guest) : Guest; };
     // Need to clear both context and state addresses if changed.
     // Only if the BP type was instruction class.
     if (Dr0Changed) {
       if (Context->Dr0 && ((Context->Dr7 >> 16) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr0, 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(Context->Dr0), 8, false);
       }
 
       if (State.Dr[0] && ((State.Dr7 >> 16) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[0], 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(State.Dr[0]), 8, false);
       }
     }
     if (Dr1Changed) {
       if (Context->Dr1 && ((Context->Dr7 >> 20) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr1, 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(Context->Dr1), 8, false);
       }
 
       if (State.Dr[1] && ((State.Dr7 >> 20) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[1], 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(State.Dr[1]), 8, false);
       }
     }
     if (Dr2Changed) {
       if (Context->Dr2 && ((Context->Dr7 >> 24) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr2, 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(Context->Dr2), 8, false);
       }
 
       if (State.Dr[2] && ((State.Dr7 >> 24) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[2], 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(State.Dr[2]), 8, false);
       }
     }
     if (Dr3Changed) {
       if (Context->Dr3 && ((Context->Dr7 >> 28) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr3, 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(Context->Dr3), 8, false);
       }
 
       if (State.Dr[3] && ((State.Dr7 >> 28) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[3], 8, false);
+        InvalidationTracker->InvalidateAlignedInterval(DrAddr(State.Dr[3]), 8, false);
       }
     }
   }
@@ -937,6 +954,10 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, v
       ".seh_endproc;");
 }
 
+// ml-er11: IsHotSMCCodePage answers from the tracker. Set once in BTCpuProcessInit, where getenv is safe.
+// MADEIRA_WOW_HOT_SMC_CHECK=0 keeps the old answer (never hot).
+static bool MadeiraWowHotSmcCheck = true;
+
 class WowSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::Allocator::FEXAllocOperators {
 public:
   WowSyscallHandler() = default;
@@ -1049,7 +1070,16 @@ public:
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
-    InvalidationTracker->InvalidateAlignedInterval(GuestWindow::ToHost(Start), Length, false);
+    // ml-erE013: with MADEIRA_WOW_JIT_INVAL=1, a removal FEXCore asked for is never filtered (as ARM64EC).
+    InvalidationTracker->InvalidateAlignedInterval(GuestWindow::ToHost(Start), Length, false, FEX_MadeiraJitInvalCheck != 0);
+  }
+
+  // ml-er11 (engine review item 11): the other half of the hot SMC pages turned on in BTCpuProcessInit
+  // (ml2020). A hot page is no longer write-protected, so its blocks must check their code per instruction;
+  // FEXCore asks here (Core.cpp CompileBlock), and the SyscallHandler default always said no. FEXCore passes a
+  // GUEST page; the tracker keys hot pages by HOST address (the fault address), so convert.
+  bool IsHotSMCCodePage(uint64_t Address) override {
+    return MadeiraWowHotSmcCheck && InvalidationTracker->IsHotSMCPage(GuestWindow::ToHost(Address));
   }
 
   // ml1277: NOT guest addresses. The only caller is FEXCore's LookupCache, which marks its own
@@ -1463,6 +1493,9 @@ void BTCpuProcessInit() {
     InvalidationTracker->EnableHotSMCPages(HotThreshold);
     LogMan::Msg::EFmt("[smc-hot] wow64: hot SMC pages {} (threshold {} write faults per second)", HotThreshold ? "on" : "off",
                       HotThreshold);
+    const char* Check = getenv("MADEIRA_WOW_HOT_SMC_CHECK"); // ml-er11
+    MadeiraWowHotSmcCheck = !(Check && Check[0] == '0' && Check[1] == '\0');
+    LogMan::Msg::EFmt("[smc-hot] ml-er11 wow64: per-instruction check of hot pages {}", MadeiraWowHotSmcCheck ? "on" : "off (MADEIRA_WOW_HOT_SMC_CHECK=0)");
   }
   ImageTracker.emplace(*CTX, false);
 
@@ -1495,6 +1528,14 @@ void BTCpuProcessInit() {
   }
 
   CPUFeatures.emplace(*CTX);
+  {
+    // ml-erE013: the ARM64EC jit-inval pair (no code check on an instruction that failed to decode, and an
+    // unfiltered removal when FEXCore asks for one) for 32-bit code. Default OFF for the first test:
+    // MADEIRA_WOW_JIT_INVAL=1 turns it on; unset or "0" keeps the old behaviour. Set before guest code runs.
+    const char* JitInval = getenv("MADEIRA_WOW_JIT_INVAL");
+    FEX_MadeiraJitInvalCheck = (JitInval && JitInval[0] == '1' && JitInval[1] == '\0') ? 1 : 0;
+    LogMan::Msg::EFmt("[jit-inval] ml-erE013 xtajit {}", FEX_MadeiraJitInvalCheck ? "on (MADEIRA_WOW_JIT_INVAL=1)" : "off");
+  }
 
   // Allocate the syscall/unixcall trampolines in the lower 2GB of the address space
   //

@@ -184,10 +184,20 @@ void ios_completion_census( void )
     for (i = 0; i < IOS_COMP_CENSUS_MAX; i++)
     {
         struct completion *c = ios_comps[i];
-        unsigned int waiters;
+        struct completion_wait *wait;
+        unsigned int waiters = 0, attached = 0;
         if (!c) continue;
         live++;
-        waiters = list_count( &c->wait_queue );
+        /* ml-erE047: remove_completion links the caller's completion_wait into
+         * wait_queue even when it hands a message out at once, and the link
+         * stays while that thread is off working. Only a wait whose own object
+         * has a thread queued on it (server select) is a thread blocked now;
+         * the rest are counted as busy-attached and never flagged. */
+        LIST_FOR_EACH_ENTRY( wait, &c->wait_queue, struct completion_wait, wait_queue_entry )
+        {
+            attached++;
+            if (!list_empty( &wait->obj.wait_queue )) waiters++;
+        }
         if (c->depth) queued++;
         if (!(c->depth && waiters)) { ios_comp_seen[i] = 0; continue; }
         if (ios_comp_seen[i] < 0xffff) ios_comp_seen[i]++;
@@ -195,10 +205,10 @@ void ios_completion_census( void )
         stuck++;
         if (rows >= 24) continue;
         rows++;
-        fprintf( stderr, "[pipe-census] COMPLETION LOST-WAKE? port=%p depth=%u attached-waiters=%u seen=%u\n",
-                 c, c->depth, waiters, ios_comp_seen[i] );
+        fprintf( stderr, "[pipe-census] COMPLETION LOST-WAKE? port=%p depth=%u blocked-waiters=%u busy-attached=%u seen=%u\n",
+                 c, c->depth, waiters, attached - waiters, ios_comp_seen[i] );
     }
-    fprintf( stderr, "[pipe-census] ---- completion ports=%d with-queued=%d queued-with-waiters-10s+=%d shown=%d rev=pipe-census-1\n",
+    fprintf( stderr, "[pipe-census] ---- completion ports=%d with-queued=%d queued-with-blocked-waiters-10s+=%d shown=%d rev=pipe-census-2\n",
              live, queued, stuck, rows );
 }
 #endif
@@ -237,10 +247,14 @@ static bool completion_init( struct object *obj, const void *init_data )
     completion->concurrent = data->concurrent;
     list_init( &completion->queue );
     list_init( &completion->wait_queue );
+    if (!(completion->sync = create_internal_sync( 1, 0 ))) return false;
 #ifdef WINE_IOS
+    /* [pipe-census] ml-erE049: add only once init can no longer fail. A failed
+     * init is freed by free_object() (object.c), which never runs ->destroy, so
+     * a slot added before the sync left a dangling pointer for the 10 s pass. */
     ios_comp_census_add( completion );   /* [pipe-census] */
 #endif
-    return !!(completion->sync = create_internal_sync( 1, 0 ));
+    return true;
 }
 
 static struct object *completion_get_sync( struct object *obj )

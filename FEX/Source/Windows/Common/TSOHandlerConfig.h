@@ -44,8 +44,8 @@ public:
     {
       FEX_CONFIG_OPT(VecTSO, VECTORTSOENABLED);
       FEX_CONFIG_OPT(MemcpyTSO, MEMCPYSETTSOENABLED);
-      LogMan::Msg::IFmt("FEX: TSO config tso={} halfbar={} vector={} memcpyset={} rev=ml513",
-                        TSOEnabled(), HalfBarrierTSOEnabled(), VecTSO(), MemcpyTSO());
+      LogMan::Msg::IFmt("FEX: TSO config tso={} halfbar={} vector={} memcpyset={} strictsplitlocks={} rev=ml513",
+                        TSOEnabled(), HalfBarrierTSOEnabled(), VecTSO(), MemcpyTSO(), StrictInProcessSplitLocks());
       /* ml538: and the EFFECTIVE host-feature set. A compiled-in default is
        * invisible to binary greps, and the whole AVX experiment is worthless
        * without proof of which way it shipped. */

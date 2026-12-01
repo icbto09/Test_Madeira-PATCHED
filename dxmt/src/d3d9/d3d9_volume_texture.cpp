@@ -11,6 +11,10 @@
 
 namespace dxmt {
 
+// ml-erE054: defined in d3d9_device.cpp (the once-read MADEIRA_D9_SUBRECT_LAST_ROW
+// switch): row_bytes, or 0 (full-pitch rows, the old read) when the key is "0".
+uint32_t d9SubRectRowBytes(uint32_t row_bytes);
+
 MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
     MTLD3D9Device *device, UINT width, UINT height, UINT depth, UINT levels, DWORD usage, D3DFORMAT format,
     D3DPOOL pool, Rc<dxmt::Texture> texture
@@ -449,8 +453,11 @@ MTLD3D9VolumeTexture::pushLevelToGpu(uint32_t level, const MTLD3D9Volume *vol) {
   // Source slices are spaced by the full mip's slice pitch (row_pitch x the
   // mip's block-row count), which exceeds the staged box height for a sub-box upload.
   uint32_t src_slice_pitch = row_pitch * D3DFormatRowCount(m_format, d.Height);
+  // ml-erE054: the locked box owns only its own row length after the last row
+  // of its last slice (see stageTextureUpload), as the 2D surface unlock passes.
   m_device->stageTextureUpload(
-      tex, m_texture, level, /*slice=*/0, origin, size, src, row_pitch, /*compressed=*/false, src_slice_pitch
+      tex, m_texture, level, /*slice=*/0, origin, size, src, row_pitch, /*compressed=*/false, src_slice_pitch,
+      d9SubRectRowBytes(D3DFormatRowPitch(m_format, size.width))
   );
   unmapMirror();
 }

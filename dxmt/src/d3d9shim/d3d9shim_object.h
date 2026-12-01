@@ -204,4 +204,22 @@ HRESULT d3d9shim_custom_create_device(IDirect3D9Ex *iface, UINT adapter_idx,
                                       D3DDISPLAYMODEEX *mode, int is_ex,
                                       void **device_out);
 
+/* ---- lazy critical sections (ml-erE211) -------------------------------- */
+/* Initialise *cs exactly once. state: 0 = not yet, 1 = being initialised,
+ * 2 = ready. A thread that loses the race waits for the winner to finish
+ * InitializeCriticalSection instead of entering a half-made section. */
+static inline void
+d3d9shim_cs_once(CRITICAL_SECTION *cs, LONG volatile *state)
+{
+    if (InterlockedCompareExchange(state, 2, 2) == 2)
+        return;
+    if (InterlockedCompareExchange(state, 1, 0) == 0) {
+        InitializeCriticalSection(cs);
+        InterlockedExchange(state, 2);
+        return;
+    }
+    while (InterlockedCompareExchange(state, 2, 2) != 2)
+        SwitchToThread();
+}
+
 #endif /* __MADEIRA_D3D9SHIM_OBJECT_H */

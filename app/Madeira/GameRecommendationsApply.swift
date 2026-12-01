@@ -268,6 +268,22 @@ extension GameRecommendations {
         if let mode = rec.display { entry.display = mode == DisplayMode.fit.rawValue ? nil : mode }
         if let mode = rec.launchMode { entry.launchMode = mode == "desktop" ? mode : nil }
         if let on = rec.startServices { entry.startServices = on ? true : nil }
+        if let args = rec.programArguments { entry.arguments = args }
+        // (grounded-direct-start) "The game" starts this program without Steam; Steam games only, and only when
+        // the program is in the install folder (a missing one leaves Madeira Dock). Off: env.MADEIRA_REC_STEAM_DIRECT = 0.
+        if let program = rec.steamDirectProgram, entry.steamAppID != nil, SteamSignIn.flag("MADEIRA_REC_STEAM_DIRECT", default: true) {
+            let root = LibraryEntry.hostURL(ofWindowsPath: entry.windowsPath)
+            if let root, let spelled = SteamDirectStart.onDisk(program, in: root, directory: false) {
+                entry.steamStart = SteamDirectStart.mode
+                entry.steamProgram = spelled   // as spelt on disk
+                entry.steamProgramSource = "choice"
+                entry.steamProgramArguments = nil
+                entry.steamProgramFolder = nil
+                LogStore.shared.log("[recommended] \(entry.title): starts \(program) directly (Start with: The game)")
+            } else {
+                LogStore.shared.log("[recommended] \(entry.title): \(program) not in the install folder; Madeira Dock stays")
+            }
+        }
     }
 
     private static var marks: [String: String] {

@@ -24,6 +24,8 @@
 #include "config/config.hpp"   /* ml869 */
 #include <deque>   /* ml1256 */
 #include <string>
+#include <atomic>
+#include <cstdlib>
 #include "d3d11_annotation.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
@@ -1428,6 +1430,28 @@ public:
   ) override {
     BCCensusRecordOp(BCCensusFormatOf(pDstResource), 0);  /* ml653 */
     BCStreamReport();  /* ml744 */
+    /* Madeira diagnostic (log only, off by default): DXMT_D11_TEX_TRACE=1. First 400 texture
+     * updates: destination format and size, subresource, box and row pitch. */
+    if (pDstResource) {
+      static const bool trace = [] {
+        const char *e = std::getenv("DXMT_D11_TEX_TRACE");
+        return e && e[0] && e[0] != '0';
+      }();
+      static std::atomic<uint32_t> traced{0};
+      if (trace && traced.load() < 400) {
+        D3D11_RESOURCE_DIMENSION dim;
+        pDstResource->GetType(&dim);
+        if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D && traced.fetch_add(1) < 400) {
+          D3D11_TEXTURE2D_DESC td;
+          ((ID3D11Texture2D *)pDstResource)->GetDesc(&td);
+          ERR("[d11-tex-trace] update ", td.Width, "x", td.Height, " fmt=", (uint32_t)td.Format,
+              " usage=", (uint32_t)td.Usage, " sub=", DstSubresource, " box=",
+              pDstBox ? (int)pDstBox->left : -1, ",", pDstBox ? (int)pDstBox->top : -1, ",",
+              pDstBox ? (int)pDstBox->right : -1, ",", pDstBox ? (int)pDstBox->bottom : -1,
+              " rowpitch=", SrcRowPitch, " flags=", CopyFlags);
+        }
+      }
+    }
     std::lock_guard<mutex_t> lock(mutex);
 
     if (!pDstResource)
@@ -6057,7 +6081,7 @@ public:
       info.requires_synchronous_initialization = true;
       scaler_entry.scaler = new TemporalScaler(ctx_->device->GetMTLDevice(), info);
       if (pDesc->MotionVectorInDisplayRes) {
-        WMTTextureInfo tex_info;
+        WMTTextureInfo tex_info = {};
         tex_info.width = scaler_entry.input_width;
         tex_info.height = scaler_entry.input_height;
         tex_info.depth = 1;

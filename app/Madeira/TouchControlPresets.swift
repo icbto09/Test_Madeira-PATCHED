@@ -59,6 +59,19 @@ struct GestureZone: Codable, Identifiable, Equatable {
     var kind: GestureZoneKind = .stick
     /// Stick zones: .pad("LS"), .pad("RS"), .joystickWASD or .joystickArrows.
     var stick: ControlAction = .pad("LS")
+    /// Stick zones: true sends relative mouse motion scaled by how far the stick is
+    /// pushed, instead of `stick` (GestureZones.swift). nil = off; old layouts decode.
+    var mouseStick: Bool?
+    /// Mouse stick: speed multiplier, 0.25...3 (nil = 1).
+    var mouseStickSpeed: Double?
+    /// Mouse stick: invert an axis. nil = Y follows the game's Invert Y setting, X is not inverted.
+    var mouseInvertX: Bool?
+    var mouseInvertY: Bool?
+    /// Stick zones: an extra action held while the stick is pushed past `thresholdAt`
+    /// (e.g. Shift for auto-sprint). nil/.none = off; old layouts decode.
+    var thresholdAction: ControlAction?
+    /// Fraction of full deflection where it fires, 0.5...1 (nil = 0.9).
+    var thresholdAt: Double?
     /// Swipe zones: what each direction presses.
     var swipe: [String: ControlAction] = ["up": .pad("D↑"), "down": .pad("D↓"),
                                           "left": .pad("D←"), "right": .pad("D→")]
@@ -77,7 +90,7 @@ struct GestureZone: Codable, Identifiable, Equatable {
     }
     var feedsPad: Bool {
         switch kind {
-        case .stick: return stick.isPad
+        case .stick: return (mouseStick != true && stick.isPad) || (GestureZoneView.thresholdEnabled && (thresholdAction?.isPad ?? false))
         case .swipe: return tap.isPad || swipe.values.contains { $0.isPad }
         case .look: return false
         }

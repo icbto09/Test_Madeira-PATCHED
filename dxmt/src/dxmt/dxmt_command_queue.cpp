@@ -200,10 +200,25 @@ CommandQueue::WaitForFinishThread() {
     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
     }
-    const bool device_error = chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError;
+    bool device_error = chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError;
     if (device_error) {
-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
-      MarkDeviceError();
+      /* madeira [bg-commit]: ported from icey9527/Madeira-15.6 0f63a32d1d. iOS refuses
+       * GPU work from a backgrounded app (MTLCommandBufferErrorDomain Code=7,
+       * kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted). That is not a
+       * lost device: drop this frame instead of MarkDeviceError(), which stalls the queue
+       * and ends the process. WMT::Error exposes only the description, so match its token.
+       * Off: MADEIRA_DXMT_BG_NONFATAL=0. */
+      static const bool bg_nonfatal = env::getEnvVar("MADEIRA_DXMT_BG_NONFATAL") != "0";
+      auto description = chunk.attached_cmdbuf.error().description().getUTF8String();
+      if (bg_nonfatal && description.find("BackgroundExecutionNotPermitted") != std::string::npos) {
+        static unsigned bg_said;
+        if (bg_said++ < 20)
+          ERR("[bg-commit] frame ", chunk.frame_, " rejected by iOS in background; dropped, device kept");
+        device_error = false;
+      } else {
+        ERR("Device error at frame ", chunk.frame_, ": ", description);
+        MarkDeviceError();
+      }
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {
       for (auto &log : logs.elements()) {

@@ -64,7 +64,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
     return E_OUTOFMEMORY;
   gpu_heap_offset_ = 0;
 
-  WMTBufferInfo buffer_info;
+  WMTBufferInfo buffer_info = {};
   buffer_info.memory.set(gpu_heap_);
   buffer_info.length = kGPUHeapSize;
   buffer_info.options = WMTResourceHazardTrackingModeUntracked;

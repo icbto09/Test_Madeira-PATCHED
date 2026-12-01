@@ -83,6 +83,26 @@ final class MadeiraDockModel: ObservableObject {
         }
     }
 
+    /// (dock-client-reseed) Opt-in: replaces a client Dock does not support with the pinned build.
+    func reseedClient() {
+        guard !preparing else { return }
+        preparing = true; error = nil; progress = "Starting…"
+        Task { @MainActor in
+            do {
+                try await SteamRuntimeInstaller.shared.reseed(prefix: MadeiraDock.prefix) { text in
+                    await MainActor.run { self.progress = text }
+                }
+                SteamLog.event("[dock-client-reseed] pinned client in place")
+            } catch {
+                self.error = error.localizedDescription
+                SteamLog.event("[dock-client-reseed] failed: \(error.localizedDescription)"
+                               + (SteamRuntimeFiles.lastConflict.map { " (at \($0))" } ?? ""))
+            }
+            preparing = false
+            refresh()
+        }
+    }
+
     /// Follows the host's report until it records a result, or the session ends
     /// without one, then removes any unconsumed sign-in transfer.
     func watchReport() {
@@ -199,7 +219,14 @@ struct MadeiraDockView: View {
                 }
                 Section {
                     if dock.clientInstalled {
-                        Label("Valve's client components are installed", systemImage: "checkmark.circle")
+                        if dock.preparing {
+                            HStack(spacing: 12) { ProgressView(); Text(dock.progress).foregroundStyle(.secondary) }
+                        } else {
+                            Label("Valve's client components are installed", systemImage: "checkmark.circle")
+                            if MadeiraConfig.flag("MADEIRA_DOCK_CLIENT_RESEED", fallback: false) {
+                                Button("Repair Steam client (replace with the supported build)") { dock.reseedClient() }
+                            }
+                        }
                     } else if dock.preparing {
                         HStack(spacing: 12) { ProgressView(); Text(dock.progress).foregroundStyle(.secondary) }
                     } else {
@@ -220,7 +247,7 @@ struct MadeiraDockView: View {
                                 if !game.installed { Text("Not fully installed").font(.caption).foregroundStyle(.secondary) }
                             }
                         }
-                        .disabled(!game.installed || !dock.clientInstalled || !signIn.signedIn)
+                        .disabled(!game.installed || !dock.clientInstalled || !signIn.signedIn || dock.preparing)
                     }
                     Toggle("Smaller JIT pool (512 MB) for this launch", isOn: $dock.compactPool)
                 } header: { Text("Installed games") } footer: {

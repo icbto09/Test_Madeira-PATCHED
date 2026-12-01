@@ -132,6 +132,7 @@ static DXGI_FORMAT dxgi_format_from_d3dx_pixel_format_id(enum d3dx_pixel_format_
         case D3DX_PIXEL_FORMAT_BC4_SNORM:               return DXGI_FORMAT_BC4_SNORM;
         case D3DX_PIXEL_FORMAT_BC5_UNORM:               return DXGI_FORMAT_BC5_UNORM;
         case D3DX_PIXEL_FORMAT_BC5_SNORM:               return DXGI_FORMAT_BC5_SNORM;
+        case D3DX_PIXEL_FORMAT_BC7_UNORM:               return DXGI_FORMAT_BC7_UNORM;
         case D3DX_PIXEL_FORMAT_R16G16B16A16_SNORM:      return DXGI_FORMAT_R16G16B16A16_SNORM;
         case D3DX_PIXEL_FORMAT_R8G8B8A8_SNORM:          return DXGI_FORMAT_R8G8B8A8_SNORM;
         case D3DX_PIXEL_FORMAT_R8G8_SNORM:              return DXGI_FORMAT_R8G8_SNORM;
@@ -386,11 +387,16 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
     *resource_data = NULL;
     hr = d3dx_image_init(data, size, &image, 0, D3DX_IMAGE_SUPPORT_DXT10);
     if (FAILED(hr))
+    {
+        MESSAGE("d3dx11: image not read, hr %#lx\n", hr);
         return E_FAIL;
+    }
 
     hr = d3dx11_image_info_from_d3dx_image(&img_info, &image);
     if (FAILED(hr))
     {
+        MESSAGE("d3dx11: image info refused, hr %#lx, d3dx format %u, file format %u\n", hr, image.format,
+                image.image_file_format);
         WARN("Invalid or unsupported image file, hr %#lx.\n", hr);
         hr = E_FAIL;
         goto end;
@@ -661,8 +667,17 @@ static HRESULT create_texture(ID3D11Device *device, const void *data, SIZE_T siz
         load_info_copy.pSrcInfo = &img_info;
 
     if (FAILED((hr = load_texture_data(data, size, &load_info_copy, &resource_data))))
+    {
+        MESSAGE("d3dx11: texture data not loaded, hr %#lx\n", hr);
         return hr;
+    }
     hr = create_d3d_texture(device, &load_info_copy, resource_data, texture);
+    if (FAILED(hr))
+        MESSAGE("d3dx11: CreateTexture failed, hr %#lx: %ux%u depth %u mips %u format %u usage %u bind %#x "
+                "cpu %#x misc %#x, first row pitch %u\n", hr, load_info_copy.Width, load_info_copy.Height,
+                load_info_copy.Depth, load_info_copy.MipLevels, load_info_copy.Format, load_info_copy.Usage,
+                load_info_copy.BindFlags, load_info_copy.CpuAccessFlags, load_info_copy.MiscFlags,
+                resource_data ? resource_data[0].SysMemPitch : 0);
     free(resource_data);
     return hr;
 }
@@ -772,14 +787,59 @@ HRESULT WINAPI D3DX11CreateTextureFromResourceW(ID3D11Device *device, HMODULE mo
     return hr;
 }
 
+/* Playport: the release runtime has no Wine debug channel, so a texture a game cannot
+ * load is reported with MESSAGE: the HRESULT and, for a DDS file, its header's format. */
+static void report_load_failure(const void *data, SIZE_T size, HRESULT hr)
+{
+    const BYTE *b = data;
+    const DWORD *d = data;
+
+    if (size < 4)
+    {
+        MESSAGE("d3dx11: SRV from memory: texture failed, hr %#lx, %Iu bytes\n", hr, size);
+        return;
+    }
+    MESSAGE("d3dx11: SRV from memory: texture failed, hr %#lx, %Iu bytes, head %02x %02x %02x %02x\n",
+            hr, size, b[0], b[1], b[2], b[3]);
+    if (size >= 128 && !memcmp(b, "DDS ", 4))
+        MESSAGE("d3dx11:   DDS %lux%lu depth %lu mips %lu flags %#lx caps2 %#lx, pixel format flags %#lx "
+                "fourcc %#lx bits %lu masks %#lx %#lx %#lx %#lx\n",
+                d[4], d[3], d[6], d[7], d[2], d[28], d[20], d[21], d[22], d[23], d[24], d[25], d[26]);
+    if (size >= 148 && !memcmp(b, "DDS ", 4) && d[21] == 0x30315844 /* DX10 */)
+        MESSAGE("d3dx11:   DX10 format %lu dimension %lu misc %#lx array %lu\n", d[32], d[33], d[34], d[35]);
+}
+
 HRESULT WINAPI D3DX11CreateShaderResourceViewFromMemory(ID3D11Device *device, const void *data,
         SIZE_T data_size, D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump,
         ID3D11ShaderResourceView **view, HRESULT *hresult)
 {
-    FIXME("device %p, data %p, data_size %Iu, load_info %p, pump %p, view %p, hresult %p stub!\n",
+    ID3D11Resource *texture;
+    HRESULT hr;
+
+    TRACE("device %p, data %p, data_size %Iu, load_info %p, pump %p, view %p, hresult %p.\n",
             device, data, data_size, load_info, pump, view, hresult);
 
-    return E_NOTIMPL;
+    if (!device || !view)
+        return E_INVALIDARG;
+    if (!data)
+        return E_FAIL;
+
+    if (pump)
+        FIXME("D3DX11 thread pump is currently unimplemented.\n");
+
+    *view = NULL;
+    if (SUCCEEDED((hr = create_texture(device, data, data_size, load_info, &texture))))
+    {
+        hr = ID3D11Device_CreateShaderResourceView(device, texture, NULL, view);
+        ID3D11Resource_Release(texture);
+        if (FAILED(hr))
+            MESSAGE("d3dx11: SRV from memory: CreateShaderResourceView failed, hr %#lx\n", hr);
+    }
+    else
+        report_load_failure(data, data_size, hr);
+    if (hresult)
+        *hresult = hr;
+    return hr;
 }
 
 HRESULT WINAPI D3DX11CreateTextureFromMemory(ID3D11Device *device, const void *data,

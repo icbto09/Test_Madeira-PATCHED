@@ -18,6 +18,9 @@ OBJ_DIR="$BUILD_DIR/obj"
 APP_LIB="$REPO_ROOT/app/Madeira/libwin32u_unix.a"
 
 mkdir -p "$OBJ_DIR"
+# ml-er1: the archive takes every obj/*.o, so start from an empty obj/: an
+# object left by a source that was removed or renamed is not archived again.
+rm -f "$OBJ_DIR"/*.o "$OBJ_DIR"/*.err
 
 # Optional Vulkan route; do not change the normal native build.
 VULKAN_FLAGS=()

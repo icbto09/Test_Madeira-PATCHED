@@ -392,7 +392,7 @@ extern "C" int madeira_ags_rewrite(const void *bc, size_t len, void **out, size_
     bool magic = false;
     for (uint32_t i = 0; i < nparts; i++) {
         uint32_t off = rd32(d + 32 + 4 * i);
-        if (off + 8 > len) return 0;
+        if (off + 8ull > len) return 0;   /* ml-erE218: 64-bit sum; off near 4 GB wrapped the 32-bit one and passed */
         uint32_t sz = rd32(d + off + 4);
         if (off + 8ull + sz > len) return 0;
         if (!memcmp(d + off, "DXIL", 4)) { dxil = d + off + 8; dxil_size = sz; }

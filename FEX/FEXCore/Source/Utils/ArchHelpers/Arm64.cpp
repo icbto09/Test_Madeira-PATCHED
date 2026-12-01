@@ -2626,4 +2626,30 @@ static std::optional<int32_t> HandleUnalignedAccessImpl(FEXCore::Core::InternalT
 }
 
 
+#ifdef FEX_IOS_HOST
+void HandleSplitAtomicFromJIT(uint64_t* GPRs, uintptr_t ProgramCounter, FEXCore::Core::CpuStateFrame* Frame) {
+  const uint32_t Instr = *reinterpret_cast<const uint32_t*>(ProgramCounter);
+  auto CTX = static_cast<Context::ContextImpl*>(Frame->Thread->CTX);
+  uint32_t* StrictSplitLockMutex {CTX->Config.StrictInProcessSplitLocks ? &CTX->StrictSplitLockMutex : nullptr};
+
+  bool Handled = false;
+  if ((Instr & CASPAL_MASK) == CASPAL_INST) {
+    Handled = HandleCASPAL(Instr, GPRs, StrictSplitLockMutex);
+  } else if ((Instr & CASAL_MASK) == CASAL_INST) {
+    Handled = HandleCASAL(GPRs, Instr, StrictSplitLockMutex);
+  } else if ((Instr & ATOMIC_MEM_MASK) == ATOMIC_MEM_INST) {
+    Handled = HandleAtomicMemOp(Instr, GPRs, StrictSplitLockMutex);
+  }
+
+  /* PLA-244: counted; the first 8 and every 65536th are logged, with the count. */
+  static uint64_t SplitLocks;
+  const uint64_t N = __atomic_add_fetch(&SplitLocks, 1, __ATOMIC_RELAXED);
+  if (!Handled) {
+    LogMan::Msg::EFmt("Unhandled JIT split lock: PC: 0x{:x} Instruction: 0x{:08x}", ProgramCounter, Instr);
+  } else if (N <= 8 || (N % 65536) == 0) {
+    LogMan::Msg::DFmt("JIT split lock #{} (the first 8 and every 65536th are logged): pc: {:X}", N, ProgramCounter);
+  }
+}
+#endif
+
 } // namespace FEXCore::ArchHelpers::Arm64

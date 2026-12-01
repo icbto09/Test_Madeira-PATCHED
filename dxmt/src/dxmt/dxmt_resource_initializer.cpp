@@ -849,7 +849,7 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
       while (length < size)
         length <<= 1;
     }
-    WMTBufferInfo buffer_info;
+    WMTBufferInfo buffer_info = {};
     buffer_info.gpu_address = 0;
     buffer_info.length = length;
     buffer_info.memory.set(nullptr);

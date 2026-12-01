@@ -1,7 +1,8 @@
-Source for: Madeira Nightly 0.2.100 og.ipa (bundle id com.willfaust.madeora, build 178)
-Made: 2026-11-24 17:29 MST
+Source for: Madeira Nightly 0.2.181.ipa (bundle id app.example.iphone, build 181)
+        and Madeira Nightly 0.2.181 iPad.ipa (same build, bundle id app.example.ipadtest)
+Made: 2026-11-29 03:48 MST
 
-Madeira: branch test/wine-1201, commit c0a60ea6d62b09aa345c1c37880dd048eadab276
+Madeira: branch test/wine-1204, commit 9a05b631580f709cce57e03f6bfd3e784e5a1f9d
 Submodules (commit, path):
    a43e0b919bf0d44ce4e5e30fee50b436db56da0a FEX (FEX-2611.1-212-ga43e0b919)
    b3fb4b9feafcd8d91c5cb510a4775143fdbef02f FEX/External/Catch2 (b3fb4b9)
@@ -19,20 +20,59 @@ Submodules (commit, path):
    9bfadd6a55fc92dbd37fa3ba089bf8b36622df4f FEX/External/zydis (9bfadd6)
    75a36c45ae1ad382b0f4e0ede0af84c11ee69928 FEX/External/zydis/dependencies/zycore (v1.5.2-7-g75a36c4)
    9f94388a339fcbb0bc95c17768eb786c85988f6e FEX/Source/Common/cpp-optparse (heads/master)
-   7dd7a422d6ba8186c31e802fd4decec5a452afa8 dxmt (heads/queue/dxmt-viewkey-2-g7dd7a42)
+   a648cf914e5b0ea804ec7f42635bbd6cbdde585f dxmt (heads/queue/dxmt-1204)
    d08488fcc82eef313b0464db37d2955709691e94 dxmt/external/nvapi (d08488f)
    9df86f2341616ef1888ae59919feaa6d4fad693d dxmt/include/native/directx (heads/main)
    9ce5d634fd7c72ad32292d007d533de84beb6a56 madeira-dock (upstream-pr/10)
-   0489b6ff8f870c29056743f982f21ebc97d09da9 wine (heads/queue/wine-1199)
+   c34f0c9768e4da3f7562a4e3673b8b34c16fa6c0 wine (heads/queue/wine-1204)
 
-Release copy (published on GitHub with Nightly 0.2.100 og): the Madeira tree as built. Madeira's FEX patches
-(build/fex-patches/0001-0024) and Dock patches (build/dock-patches/0001-0006) are already applied to the FEX and
-madeira-dock folders, as the DLLs were built (the patch files are kept in build/ as well). The PC build scripts and the
-diffs of built files are left out; build/ and BUILDING.md describe the build. The IPA is the Nightly 0.2.100 build
-with its bundle ID changed to the original com.willfaust.madeora (build number 178); no code differs.
-This build contains code ported from MetalSharp (AGPL-3.0), written by BOR1NG (Avery Felts,
-https://github.com/aaf2tbz): section views, debug registers, XSAVE state revert and Intel flags. It also contains
-code from MetalSharp-Wine (LGPL-2.1) and MetalSharp's FEX patches (MIT), and code from Mullion (LGPL-2.1-or-later,
-https://github.com/dttdrv/mullion). See THIRD-PARTY-NOTICES.md.
+The files here are the working tree the IPA was built from, so they include these local
+changes on top of the commits above (diffs in local-changes/):
+   m FEX
+   M app/Madeira/aarch64-windows/clock.exe
+   M app/Madeira/aarch64-windows/cmd.exe
+   M app/Madeira/aarch64-windows/conhost.exe
+   M app/Madeira/aarch64-windows/explorer.exe
+   M app/Madeira/aarch64-windows/iexplore.exe
+   M app/Madeira/aarch64-windows/notepad.exe
+   M app/Madeira/aarch64-windows/ntoskrnl.exe
+   M app/Madeira/aarch64-windows/regedit.exe
+   M app/Madeira/aarch64-windows/rpcss.exe
+   M app/Madeira/aarch64-windows/services.exe
+   M app/Madeira/aarch64-windows/start.exe
+   M app/Madeira/aarch64-windows/taskmgr.exe
+   M app/Madeira/aarch64-windows/wineboot.exe
+   M app/Madeira/aarch64-windows/winecfg.exe
+   M app/Madeira/aarch64-windows/winemine.exe
+   M app/Madeira/aarch64-windows/winspool.drv
+   M app/Madeira/arm64ec-windows/bthprops.cpl
+   M app/Madeira/arm64ec-windows/imaadp32.acm
+   M app/Madeira/arm64ec-windows/l3codeca.acm
+   M app/Madeira/arm64ec-windows/msacm32.drv
+   M app/Madeira/arm64ec-windows/msadp32.acm
+   M app/Madeira/arm64ec-windows/msg711.acm
+   M app/Madeira/arm64ec-windows/msgsm32.acm
+   M app/Madeira/arm64ec-windows/wineios.drv
+   M app/Madeira/arm64ec-windows/winspool.drv
+   M build/crypto-unix/gnutls_symtab_ios.c
+   M build/gnutls-ios/build.sh
+   M build/luajit-x64/build.sh
+   M build/win32u-unix/build.sh
+   M build/wineserver/build.sh
+   m dxmt
+   m madeira-dock
+   M tools/build/build-runtime-component.sh
+   M tools/build/build-wine.sh
+   M tools/build/runtime-components.py
+  ?? app/DerivedData-uisim/
+  ?? app/Madeira/licenses/OpenAL-Soft-BSD-3-Clause.txt
+  ?? app/Madeira/licenses/OpenAL-Soft-HRTF-KEMAR.txt
+  ?? app/Madeira/licenses/OpenAL-Soft-LGPL-2.txt
+  ?? app/Madeira/licenses/OpenAL-Soft-pffft.txt
+  ?? app/Madeira/openal/
+  ?? dist/
+
+Madeira patch stacks applied in the FEX and madeira-dock folders as built: build/fex-patches (28), build/dock-patches (8).
 Left out: built libraries/DLLs/IPAs, FEX prebuilt test binaries, the private Get Help key.
 MoltenVK in the IPA comes from the official Madeira 0.2.0 release IPA (Apache-2.0).
+build-shims/ holds the scripts used to cross-build on Linux (WSL) with xtool.

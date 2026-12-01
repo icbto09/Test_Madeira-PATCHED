@@ -428,6 +428,8 @@ struct JITPointers {
   uint64_t F64FYL2XP1Handler {};
   uint64_t F64FPREMHandler {};
   uint64_t F64FPREM1Handler {};
+  // PLA-244: completes a split atomic for the JIT; see HandleSplitAtomicFromJIT.
+  uint64_t SplitAtomicHandler {};
   /**  @} */
 
   // Copy of process-wide named vector constants data.

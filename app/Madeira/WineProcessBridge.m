@@ -705,6 +705,76 @@ static void madeira_japanese_prefix(NSString *prefix)
            family.UTF8String);
 }
 
+/* Arial-named fallback font (env.MADEIRA_ARIAL_FONT, default OFF; 1 = on).
+ *
+ * The prefix holds no font whose family is "Arial". Unity (RimWorld, Batman
+ * launcher text, others) asks the system font list for "Arial" and draws no
+ * text when it is absent; a Replacements/FontSubstitutes alias and a registry
+ * "Arial (TrueType)" value pointing at Tahoma do NOT help (device-tested,
+ * 0.2.101 iPad: only a font file whose own family name is Arial shows text).
+ * This copies the bundle's fonts-arial/arial.ttf and arialbd.ttf (a metric-
+ * compatible free font, see fonts-arial/LICENSE) into C:\windows\Fonts, but
+ * ONLY while no Arial file is there or the file there is ours (one marker
+ * per file records the size of the copy we wrote): a real arial.ttf that a game or the user
+ * installed is never touched. Log tag [arial-font]. */
+static int madeira_arial_font_on(void)
+{
+    const char *e = getenv("MADEIRA_ARIAL_FONT");
+    char v[16];
+    if (e && *e) return e[0] == '1';
+    if (madeira_cfg_get("env.MADEIRA_ARIAL_FONT", v, sizeof v) && v[0]) return v[0] == '1';
+    return 0;
+}
+
+static void madeira_arial_font_prefix(NSString *prefix)
+{
+    if (!madeira_arial_font_on()) return;
+    extern void ws_log(const char *fmt, ...);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *fontsDir = [prefix stringByAppendingPathComponent:@"drive_c/windows/Fonts"];
+    NSString *srcDir = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"fonts-arial"];
+    NSArray<NSString *> *present = [fm contentsOfDirectoryAtPath:fontsDir error:nil] ?: @[];
+    for (NSString *name in @[@"arial.ttf", @"arialbd.ttf"]) {
+        NSString *src = [srcDir stringByAppendingPathComponent:name];
+        unsigned long long srcSize = [[fm attributesOfItemAtPath:src error:nil] fileSize];
+        if (!srcSize) continue;   /* not in this bundle: nothing to do, nothing to log every launch */
+        /* the file already there, matched without regard to case (Wine matches names that way) */
+        NSString *found = nil;
+        for (NSString *f in present)
+            if ([f caseInsensitiveCompare:name] == NSOrderedSame) { found = f; break; }
+        /* One marker per file holds the size of the copy WE wrote. The file is ours only while it
+         * still has that size; a real Arial installed later (any other size) is never touched. */
+        NSString *marker = [fontsDir stringByAppendingPathComponent:
+                            [@".madeira-" stringByAppendingString:name]];
+        NSString *markSize = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
+        NSString *dst = [fontsDir stringByAppendingPathComponent:found ?: name];
+        if (found) {
+            unsigned long long have = [[fm attributesOfItemAtPath:dst error:nil] fileSize];
+            BOOL ours = markSize.length && have == (unsigned long long)markSize.longLongValue;
+            if (!ours) {
+                ws_log("[arial-font] %s already in C:\\windows\\Fonts and not ours: left alone", found.UTF8String);
+                continue;
+            }
+            if (have == srcSize) continue;   /* our current copy */
+        }
+        [fm createDirectoryAtPath:fontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *tmp = [dst stringByAppendingString:@".madeira-tmp"];
+        [fm removeItemAtPath:tmp error:nil];
+        NSError *err = nil;
+        BOOL ok = [fm copyItemAtPath:src toPath:tmp error:&err];
+        if (ok) {
+            [fm removeItemAtPath:dst error:nil];
+            ok = [fm moveItemAtPath:tmp toPath:dst error:&err];
+        }
+        if (ok)
+            [[NSString stringWithFormat:@"%llu", srcSize] writeToFile:marker atomically:YES
+                                                             encoding:NSUTF8StringEncoding error:nil];
+        ws_log("[arial-font] %s %s C:\\windows\\Fonts%s%s", name.UTF8String,
+               ok ? "copied to" : "could NOT be copied to", ok ? "" : ": ",
+               ok ? "" : (err.localizedDescription.UTF8String ?: ""));
+    }
+}
+
 /***********************************************************************
  *           madeira_seed_prefix_if_needed
  *
@@ -761,6 +831,7 @@ void madeira_seed_prefix_if_needed(const char *prefix_path) {
         madeira_undo_appdata_skeleton( prefix );
         madeira_ensure_locallow( prefix );
         madeira_japanese_prefix( prefix );
+        madeira_arial_font_prefix( prefix );
     }
 }
 
@@ -1455,6 +1526,30 @@ static int madeira_link_vulkan_file(NSFileManager *fm, NSString *dir, NSString *
     return [fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil] ? 1 : 0;
 }
 
+/* wcp-import: a package a person imported for THIS game (WCPStore.swift) replaces the bundle's DLLs for one
+ * route. madeira.cfg / the game's own lines: d3d11-package = <name> (DXVK), d3d12-package = <name> (vkd3d-proton).
+ * Folder: <Application Support>/WCP/<name>/ with the DLLs named as in the bundle (dxvk-d3d11.dll, d3d12.dll...).
+ * Nothing in the prefix is written; the links are remade every session, so removing the folder is the undo.
+ * env.MADEIRA_WCP_IMPORT = 0 ignores the keys. Returns the bundle folder when unset, off, unsafe or incomplete. */
+static NSString *madeira_wcp_stack(NSString *key, NSArray<NSString *> *needed, NSString *fallback)
+{
+    char v[128] = "";
+    const char *off = getenv("MADEIRA_WCP_IMPORT");
+
+    if (off && !strcmp(off, "0")) return fallback;
+    if (!madeira_cfg_get(key.UTF8String, v, sizeof v) || !v[0]) return fallback;
+    if (strchr(v, '/') || strstr(v, "..")) return fallback;
+    NSString *base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [[base stringByAppendingPathComponent:@"WCP"] stringByAppendingPathComponent:[NSString stringWithUTF8String:v]];
+    for (NSString *f in needed)
+        if (access([dir stringByAppendingPathComponent:f].fileSystemRepresentation, R_OK) != 0) {
+            dprintf(STDERR_FILENO, "[wcp] %s = %s: %s missing, bundle DLLs stay\n", key.UTF8String, v, f.UTF8String);
+            return fallback;
+        }
+    dprintf(STDERR_FILENO, "[wcp] %s = %s: using the imported package for this session\n", key.UTF8String, v);
+    return dir;
+}
+
 static void madeira_setup_vulkan(NSFileManager *fm, NSString *prefix, NSString *bundle, BOOL use_arm64ec)
 {
     NSString *win = [prefix stringByAppendingPathComponent:@"drive_c/windows"];
@@ -1504,10 +1599,12 @@ static void madeira_setup_vulkan(NSFileManager *fm, NSString *prefix, NSString *
     if (vkd3d) {
         if (access([stack stringByAppendingPathComponent:@"d3d12.dll"].fileSystemRepresentation, R_OK) == 0 &&
             access([stack stringByAppendingPathComponent:@"d3d12core.dll"].fileSystemRepresentation, R_OK) == 0) {
+            NSString *vkd3d_src = madeira_wcp_stack(@"d3d12-package", vkd3d_dlls, stack);
+
             for (NSString *dir in dirs)
                 for (NSString *dll in vkd3d_dlls)
                     vkd3d_linked += madeira_link_vulkan_file(fm, [win stringByAppendingPathComponent:dir], dll,
-                                                             [stack stringByAppendingPathComponent:dll]);
+                                                             [vkd3d_src stringByAppendingPathComponent:dll]);
         } else {
             dprintf(STDERR_FILENO, "[vulkan] d3d12 = vkd3d, but the bundle has no vulkan/arm64ec-windows/d3d12.dll and "
                     "d3d12core.dll (build/vkd3d-proton/build.sh): madeira-d3d12 stays\n");
@@ -1525,10 +1622,13 @@ static void madeira_setup_vulkan(NSFileManager *fm, NSString *prefix, NSString *
             char d3d12v[32] = "";
             BOOL d3d12_set = madeira_cfg_get("d3d12", d3d12v, sizeof d3d12v) && d3d12v[0];
 
+            NSString *dxvk_src = madeira_wcp_stack(@"d3d11-package",
+                                                   @[@"dxvk-d3d11.dll", @"dxvk-d3d10core.dll", @"dxvk-dxgi.dll"], stack);
+
             for (NSString *dir in dirs)
                 for (NSString *dll in dxvk_dlls)
                     dxvk_linked += madeira_link_vulkan_file(fm, [win stringByAppendingPathComponent:dir], dll,
-                                                            [stack stringByAppendingPathComponent:
+                                                            [dxvk_src stringByAppendingPathComponent:
                                                                 [@"dxvk-" stringByAppendingString:dll]]);
             /* Under Wine DXVK logs through __wine_dbg_output (the session log),
              * and writes no log file unless DXVK_LOG_PATH names a folder;
@@ -2412,6 +2512,7 @@ static void *wine_process_thread(void *arg) {
                     "MADEIRA_DESKTOP",          /* the game's Directly / In the Wine desktop choice */
                     "MADEIRA_FASTSYNC", "MADEIRA_FASTSYNC_SEM", "MADEIRA_CPU_COUNT", "DXMT_D9_ANISO_LIMIT",
                     "FEX_X87REDUCEDPRECISION",   /* ml1184: the game's "Reduced-precision x87" */
+                    "MADEIRA_VDCFG_PATH",        /* unity-vdcfg: set from the launch for a Unity player */
                     "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
                     "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
                     "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
@@ -3273,6 +3374,7 @@ static void *wine_process_thread(void *arg) {
         unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM");
         unsetenv("MADEIRA_CPU_COUNT"); unsetenv("DXMT_D9_ANISO_LIMIT");
         unsetenv("FEX_X87REDUCEDPRECISION");   /* ml1184 */
+        unsetenv("MADEIRA_VDCFG_PATH");        /* unity-vdcfg */
         unsetenv("MADEIRA_DINPUT_PAD");        /* ml1240 */
         madeira_bepinex_restore();             /* [bepinex-auto] WINEDLLOVERRIDES as it was before this launch */
         unsetenv("MADEIRA_BEPINEX_AUTO");      /* a game's own off line must not reach the next game */

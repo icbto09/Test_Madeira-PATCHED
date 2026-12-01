@@ -58,6 +58,7 @@ struct ModsPage: View {
             }
             .disabled(!hasFolder)
         }
+        WCPSection(game: game)   // wcp-import: hidden with env.MADEIRA_WCP_IMPORT = 0
         Section {
             if listed.isEmpty {
                 Text("Mods add to or change a game's files. Add one below; you can turn it off or remove it at any time, and the game's own files come back.")

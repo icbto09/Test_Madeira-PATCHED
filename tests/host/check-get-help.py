@@ -82,7 +82,18 @@ check('var title = "Save copy for Discord"' in view and '"Want to talk about it?
 
 # 4. The offer.
 check('GetHelpCenter.stopped(title: title, windowsPath: windowsPath' in trail, '[game-end] offers Get Help')
-check('if reason == nil, code.hasPrefix("Windows error")' in trail, 'not when the player quit or stopped it')
+check('GetHelpCenter.verdict(reason: reason' in trail and 'let legacy = reason == nil && (winErr || badCode || noWindow)' in view, 'not when the player quit or stopped it')
+# (stopped-smart, get-help-tidy) Nov 28: the Stopped offer only for a real crash, plain words, the right game; off switches.
+check('MADEIRA_STOPPED_SMART' in view and 'MADEIRA_GET_HELP_TIDY' in view, 'the two off switches are in the code')
+check('guard GetHelp.stoppedSmart else { return StopVerdict(crashed: legacy, words: nil) }' in view, 'stopped-smart off = the old rule')
+check('GetHelpCenter.sessionStarted(title: entry.title)' in trail and 'LibraryModel.shared.current != nil' in view, 'an older Stopped offer goes when another game runs')
+check('stageStoppedGame()' in (app / 'RunStatus.swift').read_text() and 'stageStoppedGame()' in (app / 'FluxLook.swift').read_text(), 'the Stopped game goes on the library stage')
+check('case .last, .noFix:' in view and 'case .noFix(let tries):' in view, 'the No fix yet screen is handled everywhere')
+check('PlainWords.alertTitle(for: model.error)' in lib, 'the library alert is titled with the game, not Library')
+# (get-help-froze) Nov 28: Game stuck? Get Help in the Session menu.
+check('MADEIRA_GET_HELP_FROZE_ROW' in view and 'GetHelp.enabled && GetHelp.frozeRow' in lib, 'the stuck-game row has its off switch')
+check(lib.count('frozeRow') >= 4 and 'live: true' in lib, 'the stuck-game row is in both Session menus and opens the live sheet')
+check('if target.live { close() } else { playAgain() }' in view and 'entry != nil && !target.live' in view, 'no Play Again over a game that still runs')
 check('if fields["background"] == nil, let game = fields["game"]' in trail, '[last-run] offers it, not after the background')
 check('lines.append("path=\\(windowsPath)")' in trail, 'the open-game marker keeps the path')
 

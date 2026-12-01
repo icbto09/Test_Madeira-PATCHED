@@ -156,6 +156,10 @@ static inline void mad_dxc_key(const struct madeira_ir_convert_args *a,
         mad_dxc_hu32(&s, m->visibility);
     }
 
+    if (a->root_flags) {   /* ml-erE056: hashed only when set, so every existing entry (flags 0) keeps its key */
+        mad_dxc_hadd(&s, "rsfl", 4);
+        mad_dxc_hu64(&s, a->root_flags);
+    }
     mad_dxc_hu32(&s, a->target_os);
     mad_dxc_hu32(&s, a->gpu_family);
     mad_dxc_hstr(&s, (const char *)(uintptr_t)a->os_version, 32);

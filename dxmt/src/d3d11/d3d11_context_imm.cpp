@@ -189,6 +189,18 @@ public:
         break;
       }
       }
+      /* madeira [d3d11-map]: ported from icey9527/Madeira-15.6 66b6b50fe3. A dynamic
+       * buffer with no CPU mapping returned S_OK with pData NULL, and the game then
+       * wrote at NULL + its ring offset (Dead Cells: fault at 0x10004). Fail the Map
+       * instead. Off: MADEIRA_DXMT_MAP_NULL_FAIL=0. */
+      if (!pMappedResource->pData) {
+        static const bool map_null_fail = env::getEnvVar("MADEIRA_DXMT_MAP_NULL_FAIL") != "0";
+        static unsigned map_null_said;
+        if (map_null_said++ < 20)
+          ERR("[d3d11-map] dynamic buffer has no CPU mapping: sub=", Subresource, " len=", buffer_length);
+        if (map_null_fail)
+          return E_OUTOFMEMORY;
+      }
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
@@ -381,7 +393,12 @@ public:
         });
       break;
     }
-    case D3D11_QUERY_PIPELINE_STATISTICS: {
+    case D3D11_QUERY_PIPELINE_STATISTICS:
+    case D3D11_QUERY_SO_STATISTICS: // ml-erE149 (upstream 3Shain/dxmt 8c92822)
+    case D3D11_QUERY_SO_STATISTICS_STREAM0:
+    case D3D11_QUERY_SO_STATISTICS_STREAM1:
+    case D3D11_QUERY_SO_STATISTICS_STREAM2:
+    case D3D11_QUERY_SO_STATISTICS_STREAM3: {
       // ignore
       break;
     }
@@ -438,7 +455,12 @@ public:
       promote_flush = true;
       break;
     }
-    case D3D11_QUERY_PIPELINE_STATISTICS: {
+    case D3D11_QUERY_PIPELINE_STATISTICS:
+    case D3D11_QUERY_SO_STATISTICS: // ml-erE149 (upstream 3Shain/dxmt 8c92822)
+    case D3D11_QUERY_SO_STATISTICS_STREAM0:
+    case D3D11_QUERY_SO_STATISTICS_STREAM1:
+    case D3D11_QUERY_SO_STATISTICS_STREAM2:
+    case D3D11_QUERY_SO_STATISTICS_STREAM3: {
       // ignore
       break;
     }
@@ -515,6 +537,16 @@ public:
     case D3D11_QUERY_PIPELINE_STATISTICS: {
       if (pData) {
         (*static_cast<D3D11_QUERY_DATA_PIPELINE_STATISTICS *>(pData)) = {};
+      }
+      return S_OK;
+    }
+    case D3D11_QUERY_SO_STATISTICS: // ml-erE149 (upstream 3Shain/dxmt 8c92822)
+    case D3D11_QUERY_SO_STATISTICS_STREAM0:
+    case D3D11_QUERY_SO_STATISTICS_STREAM1:
+    case D3D11_QUERY_SO_STATISTICS_STREAM2:
+    case D3D11_QUERY_SO_STATISTICS_STREAM3: {
+      if (pData) {
+        (*static_cast<D3D11_QUERY_DATA_SO_STATISTICS *>(pData)) = {0, 0};
       }
       return S_OK;
     }

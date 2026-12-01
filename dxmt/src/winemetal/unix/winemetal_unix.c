@@ -1,4 +1,6 @@
 #include <stdatomic.h>
+#include <stdbool.h>
+#include <pthread.h>
 #include "../../../../build/madeira_cfg.h"   /* ml1095: one config file */
 #include <sys/mman.h>
 #include <mach/vm_statistics.h>
@@ -138,6 +140,29 @@ madeira_frame_hooks_on(void) {
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
 #define STATUS_UNSUCCESSFUL 0xC0000001
+/* Madeira, from dttdrv/dxmt 9779897c3d: a call that makes an object returns it
+ * retained and drains what Metal autoreleased while making it. The Wine thread
+ * that calls in has no autorelease pool, so all of that leaked until the
+ * thread ended. MADEIRA_DXMT_CREATE_DRAIN=0 turns the pool off. */
+static int
+madeira_create_drain(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_DXMT_CREATE_DRAIN");
+    on = (e && *e == '0') ? 0 : 1;
+  }
+  return on;
+}
+#define CREATES(name)                                                          \
+  name##_made(void *obj);                                                      \
+  static NTSTATUS name(void *obj) {                                            \
+    if (!madeira_create_drain())                                               \
+      return name##_made(obj);                                                 \
+    @autoreleasepool {                                                         \
+      return name##_made(obj);                                                 \
+    }                                                                          \
+  }                                                                            \
+  static NTSTATUS name##_made
 #define STATUS_NOT_IMPLEMENTED 0xC0000002
 /* MADEIRA (WOW64_DESIGN.md section 7.4, rule 4: no fake success): the 32-bit
  * variants below fail the call when an argument block cannot be converted, so
@@ -541,7 +566,7 @@ _NSString_getCString(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newCommandQueue(void *obj) {
+CREATES(_MTLDevice_newCommandQueue)(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   if (wmtr_enabled()) {
     struct rm_arg_handle_u64 a = { params->handle, params->arg };
@@ -679,7 +704,7 @@ _MTLCommandBuffer_status(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newSharedEvent(void *obj) {
+CREATES(_MTLDevice_newSharedEvent)(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   if (wmtr_enabled()) {
     struct rm_arg_handle a = { params->handle };
@@ -739,7 +764,7 @@ madeira_cpu_cache_mode(MTLResourceOptions options) {
 }
 
 static NTSTATUS
-_MTLDevice_newBuffer(void *obj) {
+CREATES(_MTLDevice_newBuffer)(void *obj) {
   struct unixcall_mtldevice_newbuffer *params = obj;
   if (wmtr_enabled()) {
     struct WMTBufferInfo *bi = params->info.ptr;
@@ -854,6 +879,18 @@ _MTLDevice_newBuffer(void *obj) {
                                        length:info->length
                                       options:madeira_cpu_cache_mode((MTLResourceOptions)info->options)
                                   deallocator:NULL];
+    /* madeira [d11-newbuf]: ported from icey9527/Madeira-15.6 61b01aba61. Metal refuses
+     * no-copy storage that is not 16 KB page aligned (iOS host pages), and a nil buffer
+     * here turned every argument buffer into 0: Invalid Resource, black screen. Report it.
+     * The caller keeps writing through info->memory.ptr, so we cannot swap storage here
+     * without the PE side's cooperation: see REVIEW.md. */
+    if (!buffer) {
+      static unsigned nocopy_said;
+      if (nocopy_said++ < 20)
+        fprintf(stderr, "[d11-newbuf] newBufferWithBytesNoCopy refused ptr=%p len=%llu (16K aligned: %s)\n",
+                info->memory.ptr, (unsigned long long)info->length,
+                ((uintptr_t)info->memory.ptr & 16383) ? "no" : "yes");
+    }
   } else {
     buffer = [device newBufferWithLength:info->length options:madeira_cpu_cache_mode((MTLResourceOptions)info->options)];
     info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
@@ -865,7 +902,7 @@ _MTLDevice_newBuffer(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newSamplerState(void *obj) {
+CREATES(_MTLDevice_newSamplerState)(void *obj) {
   struct unixcall_mtldevice_newsamplerstate *params = obj;
   if (wmtr_enabled()) {
     uint8_t buf[sizeof(struct rm_wmt_info) + sizeof(struct WMTSamplerInfo)];
@@ -923,7 +960,7 @@ _MTLDevice_newSamplerState(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newDepthStencilState(void *obj) {
+CREATES(_MTLDevice_newDepthStencilState)(void *obj) {
   struct unixcall_mtldevice_newdepthstencilstate *params = obj;
   if (wmtr_enabled()) {
     uint8_t buf[sizeof(struct rm_wmt_info) + sizeof(struct WMTDepthStencilInfo)];
@@ -1141,13 +1178,35 @@ static bool format_bytes_per_pixel(MTLPixelFormat fmt, size_t *bpp_out) {
   }
 }
 
-static bool texture_upload_pitch_ok(id<MTLTexture> tex, size_t width, size_t bytes_per_row) {
+/* ml-erE153: a skipped copy leaves the texture empty and used to say nothing.
+ * Log the first 8 skips and then every 256th; env.MADEIRA_UPLOAD_SKIP_LOG = 0
+ * keeps it silent (the skip itself is unchanged). */
+static int upload_skip_log_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_UPLOAD_SKIP_LOG");
+    on = (e && !strcmp(e, "0")) ? 0 : 1;
+  }
+  return on;
+}
+
+static bool texture_upload_pitch_ok(id<MTLTexture> tex, size_t width, size_t bytes_per_row,
+                                    const char *where /* ml-erE153 */) {
   if (bytes_per_row == 0)
     return true;
   size_t bpp;
   if (!format_bytes_per_pixel([tex pixelFormat], &bpp))
     return true;
-  return bytes_per_row >= width * bpp;
+  if (bytes_per_row >= width * bpp)
+    return true;
+  if (upload_skip_log_on()) { /* ml-erE153 */
+    static long skips;
+    long n = __atomic_add_fetch(&skips, 1, __ATOMIC_RELAXED);
+    if (n <= 8 || !(n & 255))
+      fprintf(stderr, "[wmt] ml-erE153 %s SKIPPED: pixel format %lu, width %zu, row pitch %zu < %zu (skip #%ld)\n",
+              where, (unsigned long)[tex pixelFormat], width, bytes_per_row, width * bpp, n);
+  }
+  return false;
 }
 
 /* madeira_d3d12 copies ONE plane of a combined depth-stencil texture from a
@@ -1193,7 +1252,7 @@ extract_texture_descriptor(id<MTLTexture> desc, struct WMTTextureInfo *info) {
 };
 
 static NTSTATUS
-_MTLDevice_newTexture(void *obj) {
+CREATES(_MTLDevice_newTexture)(void *obj) {
   struct unixcall_mtldevice_newtexture *params = obj;
   if (wmtr_enabled()) {
     struct WMTTextureInfo *ti = params->info.ptr;
@@ -1229,7 +1288,7 @@ _MTLDevice_newTexture(void *obj) {
 }
 
 static NTSTATUS
-_MTLBuffer_newTexture(void *obj) {
+CREATES(_MTLBuffer_newTexture)(void *obj) {
   struct unixcall_mtlbuffer_newtexture *params = obj;
   id<MTLBuffer> buffer = (id<MTLBuffer>)params->buffer;
   struct WMTTextureInfo *info = params->info.ptr;
@@ -1275,7 +1334,7 @@ to_metal_swizzle(struct WMTTextureSwizzleChannels swizzle, enum WMTPixelFormat f
 }
 
 static NTSTATUS
-_MTLTexture_newTextureView(void *obj) {
+CREATES(_MTLTexture_newTextureView)(void *obj) {
   struct unixcall_mtltexture_newtextureview *params = obj;
   if (wmtr_enabled()) {
     /* ml820: the swizzle was sent as 0 and the host built the view without
@@ -1322,7 +1381,7 @@ _MTLDevice_minimumLinearTextureAlignmentForPixelFormat(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newLibrary(void *obj) {
+CREATES(_MTLDevice_newLibrary)(void *obj) {
   struct unixcall_mtldevice_newlibrary *params = obj;
   if (wmtr_enabled()) {
     /* DispatchData stays guest-local (it is a byte container, not an identity),
@@ -1364,7 +1423,7 @@ _MTLDevice_newLibrary(void *obj) {
 }
 
 static NTSTATUS
-_MTLLibrary_newFunction(void *obj) {
+CREATES(_MTLLibrary_newFunction)(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   if (wmtr_enabled()) {
     /* arg is a guest pointer to a C string; the NAME crosses, never the pointer. */
@@ -1784,7 +1843,7 @@ static obj_handle_t madeira_arch_create(id<MTLDevice> device, id descriptor, int
 }
 
 static NTSTATUS
-_MTLDevice_newComputePipelineState(void *obj) {
+CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
   struct unixcall_mtldevice_newcomputepso *params = obj;
   if (wmtr_enabled()) {
     uint8_t buf[sizeof(struct rm_wmt_info) + sizeof(struct WMTComputePipelineInfo)];
@@ -2058,7 +2117,7 @@ MTLMeshRenderPipelineDescriptor ()
 #endif
 
 static NTSTATUS
-_MTLDevice_newRenderPipelineState(void *obj) {
+CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
   if (wmtr_enabled()) {
     /* The WHOLE descriptor crosses: eight colour attachments, blend factors,
@@ -2265,7 +2324,7 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
     if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 0);
   }
   [madeira_arch release];
-  params->ret_error = (obj_handle_t)err;
+  params->ret_error = (obj_handle_t)[err retain];
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
                                                                                                      error:&err];
@@ -2321,7 +2380,7 @@ static int madeira_null_fs_fix(id<MTLDevice> dev, MTLMeshRenderPipelineDescripto
 }
 
 static NTSTATUS
-_MTLDevice_newMeshRenderPipelineState(void *obj) {
+CREATES(_MTLDevice_newMeshRenderPipelineState)(void *obj) {
   struct unixcall_mtldevice_newmeshrenderpso *params = obj;
   if (wmtr_enabled()) {
     /* The whole descriptor crosses, as the render one does: object/mesh/fragment
@@ -2689,7 +2748,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
       /* iOS-Madeira: skip BC-pitch uploads to remapped RGBA8 textures. Not for
        * a plane copy: one plane is 4 or 1 bytes per pixel, not the combined
        * format's (as the texture->buffer case below, ml1102). */
-      if (!plane && !texture_upload_pitch_ok(dst, body->size.width, body->bytes_per_row))
+      if (!plane && !texture_upload_pitch_ok(dst, body->size.width, body->bytes_per_row, "buffer-to-texture copy"))
         break;
       wmt_stale_check(body->src, "blit copy src"); wmt_stale_check(body->dst, "blit copy dst");
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
@@ -2727,7 +2786,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
        * Depth32Float_Stencil8 texture is 4 or 1 bytes per pixel, not the
        * combined format's, and this check silently dropped every depth capture
        * (all-zero DepthTarget files in ph-rdr55). */
-      if (!body->options && !texture_upload_pitch_ok(src, body->size.width, body->bytes_per_row))
+      if (!body->options && !texture_upload_pitch_ok(src, body->size.width, body->bytes_per_row, "texture-to-buffer copy"))
         break;
       [encoder copyFromTexture:src
                        sourceSlice:body->slice
@@ -3550,7 +3609,7 @@ _MTLTexture_replaceRegion(void *obj) {
   }
   id<MTLTexture> tex = (id<MTLTexture>)params->texture;
   /* iOS-Madeira: skip BC-pitch uploads to remapped RGBA8 textures. */
-  if (!texture_upload_pitch_ok(tex, params->size.width, params->bytes_per_row))
+  if (!texture_upload_pitch_ok(tex, params->size.width, params->bytes_per_row, "replaceRegion"))
     return STATUS_SUCCESS;
   [tex replaceRegion:MTLRegionMake3D(
                          params->origin.x, params->origin.y, params->origin.z,
@@ -4324,7 +4383,7 @@ static const int SIGNALS[] = {
 };
 
 static NTSTATUS
-_MTLDevice_newTemporalScaler(void *obj) {
+CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
   MTLFXTemporalScalerDescriptor *desc = [[MTLFXTemporalScalerDescriptor alloc] init];
   const struct WMTFXTemporalScalerInfo *info = params->info.ptr;
@@ -4367,7 +4426,7 @@ _MTLDevice_newTemporalScaler(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newSpatialScaler(void *obj) {
+CREATES(_MTLDevice_newSpatialScaler)(void *obj) {
   struct unixcall_mtldevice_newfxspatialscaler *params = obj;
   MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
   const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
@@ -5911,7 +5970,7 @@ _MetalLayer_getEDRValue(void *obj) {
 }
 
 static NTSTATUS
-_MTLLibrary_newFunctionWithConstants(void *obj) {
+CREATES(_MTLLibrary_newFunctionWithConstants)(void *obj) {
   struct unixcall_mtllibrary_newfunction_with_constants *params = obj;
   if (wmtr_enabled()) {
     /* Each constant's VALUE is inlined; the pointer inside WMTFunctionConstant
@@ -6060,18 +6119,34 @@ _MTLSharedEvent_signalValue(void *obj) {
 
 #ifndef DXMT_NATIVE
 
+/* Madeira: MADEIRA_DXMT_LISTENER_SAFE=0 goes back to the old listener
+ * (no lock, no reference count). Read once, since create decides which
+ * structure every later call on the same handle sees. */
+static int
+madeira_listener_safe(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_DXMT_LISTENER_SAFE");
+    on = (e && *e == '0') ? 0 : 1;
+  }
+  return on;
+}
+
+/* 0.2.181 build fix: the legacy copy below calls NtSetEvent before the declaration further down. */
+extern NTSTATUS NtSetEvent(void *handle, void *prev_state);
+
+/* The listener before the race fix, kept for the off switch. */
 typedef struct {
   _Atomic(CFRunLoopRef) runloop_ref;
   MTLSharedEventListener *shared_listener;
-} *shared_event_listener_t;
+} *legacy_event_listener_t;
 
-extern NTSTATUS NtSetEvent(void *handle, void *prev_state);
 
 static NTSTATUS
-_MTLSharedEvent_setWin32EventAtValue(void *obj) {
+_MTLSharedEvent_setWin32EventAtValue_legacy(void *obj) {
   struct unixcall_mtlsharedevent_setevent *params = obj;
-  void *nt_event_handle = (shared_event_listener_t)params->event_handle;
-  shared_event_listener_t q = (shared_event_listener_t)params->shared_event_listener;
+  void *nt_event_handle = (void *)params->event_handle;
+  legacy_event_listener_t q = (legacy_event_listener_t)params->shared_event_listener;
   [(id<MTLSharedEvent>)params->shared_event
       notifyListener:q->shared_listener
              atValue:params->value
@@ -6093,9 +6168,9 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
 }
 
 static NTSTATUS
-_SharedEventListener_start(void *obj) {
+_SharedEventListener_start_legacy(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  shared_event_listener_t q = (shared_event_listener_t)params->handle;
+  legacy_event_listener_t q = (legacy_event_listener_t)params->handle;
   CFRunLoopRef uninited = NULL;
   if (q && atomic_compare_exchange_strong(&q->runloop_ref, &uninited, CFRunLoopGetCurrent())) {
     /* Add a dummy source so the runloop stays running */
@@ -6108,9 +6183,9 @@ _SharedEventListener_start(void *obj) {
 }
 
 static NTSTATUS
-_SharedEventListener_create(void *obj) {
+_SharedEventListener_create_legacy(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
-  shared_event_listener_t q = malloc(sizeof(*q));
+  legacy_event_listener_t q = malloc(sizeof(*q));
   if (q) {
     q->runloop_ref = NULL;
     q->shared_listener = [[MTLSharedEventListener alloc] init];
@@ -6120,9 +6195,9 @@ _SharedEventListener_create(void *obj) {
 }
 
 static NTSTATUS
-_SharedEventListener_destroy(void *obj) {
+_SharedEventListener_destroy_legacy(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  shared_event_listener_t q = (shared_event_listener_t)params->handle;
+  legacy_event_listener_t q = (legacy_event_listener_t)params->handle;
   if (q && q->runloop_ref) {
     CFRunLoopStop(q->runloop_ref);
     q->runloop_ref = NULL;
@@ -6130,6 +6205,172 @@ _SharedEventListener_destroy(void *obj) {
     q->shared_listener = nil;
     free(q);
   }
+  return STATUS_SUCCESS;
+}
+
+
+/*
+ * A listener is shared by the PE thread that owns it (create and destroy),
+ * the PE thread that runs its run loop (start), and Metal's notification
+ * blocks, which run on a dispatch queue at any time, also after destroy.
+ * The mutex guards run_loop, stop_requested and shared_listener; the cond
+ * wakes notification blocks that wait for the run loop. The structure is
+ * freed when the last reference goes: one is the owner's (dropped by
+ * destroy), one the start thread's, and each pending notification holds
+ * one. destroy never waits for the start thread, since that thread may
+ * already be gone at process exit; the owner joins it on the PE side.
+ */
+typedef struct {
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+  /* The listener thread's run loop, retained; NULL before start publishes
+   * it and after CFRunLoopRun returned. */
+  CFRunLoopRef run_loop;
+  bool stop_requested;
+  atomic_uint refcount;
+  MTLSharedEventListener *shared_listener;
+} *shared_event_listener_t;
+
+extern NTSTATUS NtSetEvent(void *handle, void *prev_state);
+
+static void
+shared_event_listener_release(shared_event_listener_t q) {
+  if (atomic_fetch_sub(&q->refcount, 1) == 1) {
+    pthread_cond_destroy(&q->cond);
+    pthread_mutex_destroy(&q->mutex);
+    free(q);
+  }
+}
+
+static NTSTATUS
+_MTLSharedEvent_setWin32EventAtValue(void *obj) {
+  if (!madeira_listener_safe())
+    return _MTLSharedEvent_setWin32EventAtValue_legacy(obj);
+  struct unixcall_mtlsharedevent_setevent *params = obj;
+  void *nt_event_handle = (void *)params->event_handle;
+  shared_event_listener_t q = (shared_event_listener_t)params->shared_event_listener;
+  MTLSharedEventListener *listener;
+
+  pthread_mutex_lock(&q->mutex);
+  if (q->stop_requested) {
+    pthread_mutex_unlock(&q->mutex);
+    return STATUS_SUCCESS;
+  }
+  listener = [q->shared_listener retain];
+  atomic_fetch_add(&q->refcount, 1);
+  pthread_mutex_unlock(&q->mutex);
+
+  [(id<MTLSharedEvent>)params->shared_event
+      notifyListener:listener
+             atValue:params->value
+               block:^(id<MTLSharedEvent> _e, uint64_t _v) {
+                 /* NtSetEvent needs a Wine thread, so hand it to the
+                  * listener's run loop. A notification may come before the
+                  * run loop is published; wait for it then. Once the
+                  * listener is being destroyed, drop the notification. */
+                 pthread_mutex_lock(&q->mutex);
+                 while (!q->run_loop && !q->stop_requested)
+                   pthread_cond_wait(&q->cond, &q->mutex);
+                 if (q->run_loop && !q->stop_requested) {
+                   CFRunLoopPerformBlock(q->run_loop, kCFRunLoopCommonModes, ^{
+                     NtSetEvent(nt_event_handle, NULL);
+                   });
+                   CFRunLoopWakeUp(q->run_loop);
+                 }
+                 pthread_mutex_unlock(&q->mutex);
+                 shared_event_listener_release(q);
+               }];
+  [listener release];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_SharedEventListener_start(void *obj) {
+  if (!madeira_listener_safe())
+    return _SharedEventListener_start_legacy(obj);
+  struct unixcall_generic_obj_noret *params = obj;
+  shared_event_listener_t q = (shared_event_listener_t)params->handle;
+  CFRunLoopRef run_loop;
+  CFRunLoopSourceContext source_context = {0};
+  CFRunLoopSourceRef source;
+
+  if (!q)
+    return STATUS_SUCCESS;
+
+  pthread_mutex_lock(&q->mutex);
+  if (q->stop_requested) {
+    /* destroy came first: nothing will ever stop a run loop started now. */
+    pthread_mutex_unlock(&q->mutex);
+    shared_event_listener_release(q);
+    return STATUS_SUCCESS;
+  }
+  run_loop = CFRunLoopGetCurrent();
+  /* Add a dummy source so the runloop stays running */
+  source = CFRunLoopSourceCreate(NULL, 0, &source_context);
+  CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
+  CFRelease(source);
+  q->run_loop = (CFRunLoopRef)CFRetain(run_loop);
+  pthread_cond_broadcast(&q->cond);
+  /* destroy stops the run loop with a block queued on it, which runs even
+   * when it is queued before CFRunLoopRun starts, unlike CFRunLoopStop. */
+  while (!q->stop_requested) {
+    pthread_mutex_unlock(&q->mutex);
+    CFRunLoopRun();
+    pthread_mutex_lock(&q->mutex);
+  }
+  q->run_loop = NULL;
+  pthread_mutex_unlock(&q->mutex);
+  CFRelease(run_loop);
+  shared_event_listener_release(q);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_SharedEventListener_create(void *obj) {
+  if (!madeira_listener_safe())
+    return _SharedEventListener_create_legacy(obj);
+  struct unixcall_generic_obj_ret *params = obj;
+  shared_event_listener_t q = malloc(sizeof(*q));
+  if (q) {
+    pthread_mutex_init(&q->mutex, NULL);
+    pthread_cond_init(&q->cond, NULL);
+    q->run_loop = NULL;
+    q->stop_requested = false;
+    /* The owner's reference and the start thread's. */
+    atomic_init(&q->refcount, 2);
+    q->shared_listener = [[MTLSharedEventListener alloc] init];
+  }
+  params->ret = (obj_handle_t)q;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_SharedEventListener_destroy(void *obj) {
+  if (!madeira_listener_safe())
+    return _SharedEventListener_destroy_legacy(obj);
+  struct unixcall_generic_obj_noret *params = obj;
+  shared_event_listener_t q = (shared_event_listener_t)params->handle;
+  MTLSharedEventListener *listener;
+
+  if (!q)
+    return STATUS_SUCCESS;
+
+  pthread_mutex_lock(&q->mutex);
+  q->stop_requested = true;
+  if (q->run_loop) {
+    CFRunLoopPerformBlock(q->run_loop, kCFRunLoopCommonModes, ^{
+      CFRunLoopStop(CFRunLoopGetCurrent());
+    });
+    CFRunLoopWakeUp(q->run_loop);
+  }
+  listener = q->shared_listener;
+  q->shared_listener = nil;
+  /* Wake notifications waiting for a run loop; they are dropped now. */
+  pthread_cond_broadcast(&q->cond);
+  pthread_mutex_unlock(&q->mutex);
+
+  [listener release];
+  shared_event_listener_release(q);
   return STATUS_SUCCESS;
 }
 
@@ -6158,14 +6399,14 @@ _SharedEventListener_destroy(void *obj) {
 #endif
 
 static NTSTATUS
-_MTLDevice_newFence(void *obj) {
+CREATES(_MTLDevice_newFence)(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newFence];
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
-_MTLDevice_newEvent(void *obj) {
+CREATES(_MTLDevice_newEvent)(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newEvent];
   return STATUS_SUCCESS;
@@ -6261,7 +6502,7 @@ _WMTGetOSVersion(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newBinaryArchive(void *obj) {
+CREATES(_MTLDevice_newBinaryArchive)(void *obj) {
   struct unixcall_mtldevice_newbinaryarchive *params = obj;
   NSString *path_str = NULL;
   NSURL *url = NULL;
@@ -6310,7 +6551,7 @@ _DispatchData_alloc_init(void *obj) {
 @end
 
 static NTSTATUS
-_MTLDevice_newSharedTexture(void *obj) {
+CREATES(_MTLDevice_newSharedTexture)(void *obj) {
   struct unixcall_mtldevice_newtexture *params = obj;
   if (wmtr_enabled()) {
     /* A shared texture cannot cross machines; the host makes an ordinary one
@@ -6405,7 +6646,7 @@ _WMTBootstrapLookUp(void *obj) {
 @end
 
 static NTSTATUS
-_MTLSharedEvent_createMachPort(void *obj) {
+CREATES(_MTLSharedEvent_createMachPort)(void *obj) {
   struct unixcall_mtlsharedevent_createmachport *params = obj;
   id<MTLSharedEvent> event = (id<MTLSharedEvent>)params->event;
   MTLSharedEventHandle *handle = [event newSharedEventHandle];
@@ -6422,7 +6663,7 @@ _MTLSharedEvent_createMachPort(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newSharedEventWithMachPort(void *obj) {
+CREATES(_MTLDevice_newSharedEventWithMachPort)(void *obj) {
   struct unixcall_mtldevice_newsharedeventwithmachport *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   id<MTLDeviceSPI> deviceSPI = (id<MTLDeviceSPI>)device;
@@ -6452,7 +6693,7 @@ _MTLSharedEvent_waitUntilSignaledValue(void *obj) {
 }
 
 static NTSTATUS
-_MTLCounterSampleBuffer_newTimestampBuffer(void *obj) {
+CREATES(_MTLCounterSampleBuffer_newTimestampBuffer)(void *obj) {
   struct unixcall_mtlcountersamplebuffer_newtimestampbuffer *params = obj;
   if (wmtr_enabled()) {
     params->ret = 0;
@@ -6577,7 +6818,7 @@ _MTLCommandBuffer_property(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newTileRenderPipelineState(void *obj) {
+CREATES(_MTLDevice_newTileRenderPipelineState)(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
   const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
   if (wmtr_enabled()) {
@@ -6669,7 +6910,7 @@ wmt_remote_residency_batch(uint64_t set, uint32_t action, const obj_handle_t *al
 }
 
 static NTSTATUS
-_MTLDevice_newResidencySet(void *obj) {
+CREATES(_MTLDevice_newResidencySet)(void *obj) {
   struct unixcall_mtldevice_newresidencyset *params = obj;
   if (wmtr_enabled()) {
     struct rm_arg_handle_u64 request = {params->device, params->init_capacity};
@@ -6747,7 +6988,7 @@ _MTLCommandQueue_addResidencySet(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newHeap(void *obj) {
+CREATES(_MTLDevice_newHeap)(void *obj) {
   struct unixcall_mtldevice_newheap *params = obj;
   struct WMTHeapInfo const *info = params->info.ptr;
   if (wmtr_enabled()) {
@@ -6853,7 +7094,7 @@ _MTLDevice_heapTextureSizeAndAlign(void *obj) {
 }
 
 static NTSTATUS
-_MTLHeap_newBuffer(void *obj) {
+CREATES(_MTLHeap_newBuffer)(void *obj) {
   struct unixcall_mtlheap_newbuffer *params = obj;
   struct WMTBufferInfo *info = params->info.ptr;
   if (wmtr_enabled()) {
@@ -6912,7 +7153,7 @@ _MTLHeap_newBuffer(void *obj) {
 }
 
 static NTSTATUS
-_MTLHeap_newTexture(void *obj) {
+CREATES(_MTLHeap_newTexture)(void *obj) {
   struct unixcall_mtlheap_newtexture *params = obj;
   struct WMTTextureInfo *info = params->info.ptr;
   if (wmtr_enabled()) {
@@ -6949,7 +7190,7 @@ _MTLHeap_newTexture(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newIndirectCommandBuffer(void *obj) {
+CREATES(_MTLDevice_newIndirectCommandBuffer)(void *obj) {
   struct unixcall_mtldevice_newicb *params = obj;
   struct WMTIndirectCommandBufferInfo *info = params->info.ptr;
   if (wmtr_enabled()) {
@@ -7007,7 +7248,7 @@ _MTLDevice_newIndirectCommandBuffer(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_newLibraryWithSource(void *obj) {
+CREATES(_MTLDevice_newLibraryWithSource)(void *obj) {
   struct unixcall_mtldevice_newlibrarywithsource *params = obj;
   if (wmtr_enabled()) {
     params->ret_library = params->ret_error = 0;
@@ -8347,8 +8588,9 @@ static NTSTATUS _madeira_ctl(void *args) {
     break;
   }
   case 5: {   /* ml1128: the PE counter block the probe samples */
-    extern volatile uint64_t ios_xp_pe_block, ios_xp_pe_len;
-    ios_xp_pe_len = a->len; ios_xp_pe_block = a->ptr;
+    /* ml-erE007: ntdll records the publishing process with the block, so its exit can drop it */
+    extern void ios_xp_pe_publish(uint64_t ptr, uint64_t len);
+    ios_xp_pe_publish(a->ptr, a->len);
     a->ret = 1;
     break;
   }

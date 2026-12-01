@@ -1287,8 +1287,8 @@ static void DSOUND_PerformMix(DirectSoundDevice *device)
 		LeaveCriticalSection(&device->mixlock);
 		return;
 	}
-	if (frames > device->frag_frames * 3)
-		frames = device->frag_frames * 3;
+	if (frames > device->frag_frames * DSOUND_AHEAD_PERIODS)
+		frames = device->frag_frames * DSOUND_AHEAD_PERIODS;
 
 	if (device->priolevel != DSSCL_WRITEPRIMARY) {
 		void *buffer = NULL;

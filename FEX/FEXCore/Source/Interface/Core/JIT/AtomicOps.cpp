@@ -112,10 +112,10 @@ DEF_OP(CAS) {
 
   if (CTX->HostFeatures.SupportsAtomics) {
     if (Expected == Dst && Dst != MemSrc && Dst != Desired) {
-      casal(SubEmitSize, Dst, Desired, MemSrc);
+      EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { casal(SubEmitSize, Dst, Desired, MemSrc); });
     } else {
       mov(EmitSize, TMP2, Expected);
-      casal(SubEmitSize, TMP2, Desired, MemSrc);
+      EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { casal(SubEmitSize, TMP2, Desired, MemSrc); });
       mov(EmitSize, Dst, TMP2.R());
     }
   } else {
@@ -164,7 +164,7 @@ DEF_OP(AtomicSwap) {
                                                           ARMEmitter::SubRegSize::i8Bit;
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldswpal(SubEmitSize, Src, GetReg(Node), MemSrc);
+    EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(OpSize), [&] { ldswpal(SubEmitSize, Src, GetReg(Node), MemSrc); });
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
@@ -184,7 +184,7 @@ DEF_OP(AtomicFetchAdd) {
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldaddal(SubEmitSize, Src, GetReg(Node), MemSrc);
+    EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { ldaddal(SubEmitSize, Src, GetReg(Node), MemSrc); });
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
@@ -206,7 +206,7 @@ DEF_OP(AtomicFetchSub) {
 
   if (CTX->HostFeatures.SupportsAtomics) {
     neg(EmitSize, TMP2, Src);
-    ldaddal(SubEmitSize, TMP2, GetReg(Node), MemSrc);
+    EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { ldaddal(SubEmitSize, TMP2, GetReg(Node), MemSrc); });
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
@@ -228,7 +228,7 @@ DEF_OP(AtomicFetchAnd) {
 
   if (CTX->HostFeatures.SupportsAtomics) {
     mvn(EmitSize, TMP2, Src);
-    ldclral(SubEmitSize, TMP2, GetReg(Node), MemSrc);
+    EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { ldclral(SubEmitSize, TMP2, GetReg(Node), MemSrc); });
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
@@ -249,7 +249,7 @@ DEF_OP(AtomicFetchCLR) {
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldclral(SubEmitSize, Src, GetReg(Node), MemSrc);
+    EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { ldclral(SubEmitSize, Src, GetReg(Node), MemSrc); });
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
@@ -270,7 +270,7 @@ DEF_OP(AtomicFetchOr) {
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldsetal(SubEmitSize, Src, GetReg(Node), MemSrc);
+    EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { ldsetal(SubEmitSize, Src, GetReg(Node), MemSrc); });
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
@@ -291,7 +291,7 @@ DEF_OP(AtomicFetchXor) {
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldeoral(SubEmitSize, Src, GetReg(Node), MemSrc);
+    EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { ldeoral(SubEmitSize, Src, GetReg(Node), MemSrc); });
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
@@ -317,7 +317,7 @@ DEF_OP(AtomicFetchNeg) {
     (void)Bind(&LoopTop);
     mov(EmitSize, TMP4, TMP2);
     neg(EmitSize, TMP3, TMP2);
-    casal(SubEmitSize, TMP2, TMP3, MemSrc);
+    EmitSplitAwareAtomic(MemSrc, IR::OpSizeToSize(IROp->Size), [&] { casal(SubEmitSize, TMP2, TMP3, MemSrc); });
     sub(EmitSize, TMP3, TMP2, TMP4);
     (void)cbnz(EmitSize, TMP3, &LoopTop);
     mov(EmitSize, GetReg(Node), TMP2.R());

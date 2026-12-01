@@ -87,6 +87,32 @@ WINE_DECLARE_DEBUG_CHANNEL(seh);
 WINE_DECLARE_DEBUG_CHANNEL(threadname);
 
 static LONG nb_threads = 1;
+#ifdef WINE_IOS
+/* ml-erE039: every pseudo-process lives in this one task, so the static above was
+ * shared: a child's boot thread (pthread_create in process_ios.c, never counted)
+ * still subtracted at its exit, the count drifted down, and once it reached 0 an
+ * ordinary thread exit in any process ended that process. Each registered child
+ * now has its own count (server_ios.c, ios_nb_threads_ptr: 1 for the boot thread
+ * at registration); the session keeps the static. A thread of a child that has
+ * already exited gets a count that never reaches 0. The three uses below
+ * (spawn_thread, abort_thread, exit_thread) read it through this macro.
+ * env.MADEIRA_THREAD_COUNT_PER_PROC = 0: one shared count again (read once). */
+static LONG *ios_nb_threads_cur( void )
+{
+    extern LONG *ios_nb_threads_ptr( void );
+    static int on = -1;
+    LONG *p;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_THREAD_COUNT_PER_PROC" );
+        on = !(e && !strcmp( e, "0" ));
+    }
+    if (!on || !(p = ios_nb_threads_ptr())) return &nb_threads;
+    return p;
+}
+#define nb_threads (*ios_nb_threads_cur())
+#endif
 
 static inline int get_unix_exit_code( NTSTATUS status )
 {
@@ -2219,10 +2245,51 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
 /***********************************************************************
  *           abort_thread
  */
+#ifdef WINE_IOS
+/* ml-erE040: the boot thread of a pseudo-process (the app's wine_process_thread for the
+ * session, ios_child_thread_entry for a child) is the only one whose exit() longjmps
+ * back to where that process is cleaned up. When ExitProcess runs on another thread,
+ * that thread's exit() is a plain pthread_exit, and the boot thread, killed by the
+ * server, came here and ended with pthread_exit too: wine_process_thread never
+ * returned and the app kept the game "running" with a black window. Now a boot thread
+ * whose process has ended (process_exit_wrapper ran for it; waits up to 2 s for the
+ * exiting thread to get there) leaves through exit() as an ordinary exit would.
+ * env.MADEIRA_BOOT_THREAD_END = 0: pthread_exit as before (read once). */
+static void ios_boot_thread_end_if_process_ended( void )
+{
+    extern int ios_process_has_ended( void *peb, int *status );
+    extern void *ios_jit_current_peb( void );
+    static int on = -1;
+    void *peb;
+    int i, code;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_BOOT_THREAD_END" );
+        on = !(e && !strcmp( e, "0" ));
+    }
+    if (!on || !wine_ios_exit_initialized || !pthread_equal( pthread_self(), wine_ios_main_thread )) return;
+    if (!(peb = ios_jit_current_peb())) return;
+    for (i = 0; i < 100; i++)
+    {
+        if (ios_process_has_ended( peb, &code ))
+        {
+            dprintf( 2, "[boot-end] ml-erE040 the boot thread of peb=%p was killed after its process "
+                     "ended (status 0x%x): leaving through exit()\n", peb, (unsigned)code );
+            exit( code );
+        }
+        usleep( 20000 );
+    }
+}
+#endif
+
 void abort_thread( int status )
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+#ifdef WINE_IOS
+    ios_boot_thread_end_if_process_ended();   /* ml-erE040 */
+#endif
     pthread_exit_wrapper( status );
 }
 

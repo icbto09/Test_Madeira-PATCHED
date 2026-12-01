@@ -198,7 +198,7 @@ public:
       break;
     }
 
-    WMTTextureInfo texture_info;
+    WMTTextureInfo texture_info = {};
     HRESULT hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), texture_info, desc_);
     if (FAILED(hr))
       return hr;

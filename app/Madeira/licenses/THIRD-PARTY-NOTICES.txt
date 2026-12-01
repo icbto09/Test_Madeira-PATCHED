@@ -99,7 +99,7 @@ modifications is permitted.
 MetalSharp (AGPL-3.0): some of Madeira's Overwatch 2 emulation fixes (section views, the x86 debug registers, the
 XSAVE state revert and the Intel flag behaviour) are ported from MetalSharp and MetalSharp-Wine, written by BOR1NG
 (Avery Felts, https://github.com/aaf2tbz). Thank you, BOR1NG. The complete source of each build that contains this
-code is published at https://github.com/camhoc/Madeira.
+code is published at https://github.com/camhoc/Madeira. AGPL-3.0 text: AGPL-3.0.txt.
 
 MetalSharp-Wine (LGPL): the Overwatch 2 clock/CPU-speed fix and x64 context fields are also ported from MetalSharp-Wine by
 BOR1NG (Avery Felts, https://github.com/aaf2tbz).

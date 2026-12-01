@@ -267,7 +267,7 @@ public:
 
 private:
   WMT::Device device_;
-  WMTBufferInfo buffer_info_;
+  WMTBufferInfo buffer_info_ = {};
 };
 
 class StagingBufferBlockAllocator {
@@ -352,7 +352,7 @@ public:
     placed = true;
 #endif
     block.mapped_address = placed ? malloc(block_size) : nullptr;
-    WMTBufferInfo info;
+    WMTBufferInfo info = {};
     info.options = buffer_info_;
     info.memory.set(block.mapped_address);
     info.length = block_size;

@@ -110,6 +110,9 @@ private:
   uint64_t F64FPREMHandlerAddress {};
   uint64_t F64FPREM1HandlerAddress {};
 
+  uint64_t SplitAtomicHandlerAddress {};
+  void EmitSplitAtomicHandler();
+
   void EmitDispatcher();
   uint64_t GenerateABICall(FallbackABI ABI);
 

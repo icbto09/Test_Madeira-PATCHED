@@ -4,6 +4,7 @@
 #include "dxmt_staging.hpp"
 #include "dxmt_texture.hpp"
 #include "dxmt_keyed_mutex.hpp"
+#include "util_env.hpp" // ml-erE150
 #include "d3d11_device_child.hpp"
 #include "com/com_pointer.hpp"
 #include "com/com_guid.hpp"
@@ -294,7 +295,25 @@ public:
     if (!pUsage) {
       return E_INVALIDARG;
     }
-    *pUsage = 0;
+    // ml-erE150: report the real usage, as upstream 3Shain/dxmt 25ea28f does.
+    // env.MADEIRA_DXGI_USAGE = 0 restores the old constant 0.
+    static const bool real_usage = env::getEnvVar("MADEIRA_DXGI_USAGE") != "0";
+    if (!real_usage) {
+      *pUsage = 0;
+      return S_OK;
+    }
+    DXGI_USAGE usage = DXGI_CPU_ACCESS_NONE;
+    if (desc.Usage == D3D11_USAGE_DYNAMIC)
+      usage = DXGI_CPU_ACCESS_DYNAMIC;
+    else if (desc.Usage == D3D11_USAGE_STAGING)
+      usage = DXGI_CPU_ACCESS_READ_WRITE;
+    if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_CONSTANT_BUFFER))
+      usage |= DXGI_USAGE_SHADER_INPUT;
+    if (desc.BindFlags & D3D11_BIND_RENDER_TARGET)
+      usage |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    if (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
+      usage |= DXGI_USAGE_UNORDERED_ACCESS;
+    *pUsage = usage;
     return S_OK;
   }
 

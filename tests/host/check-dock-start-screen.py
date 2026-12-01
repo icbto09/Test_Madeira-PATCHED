@@ -104,7 +104,10 @@ for held in ('[session-once] launch held', '[session-once] Dock launch held'):
     k = content.index(held)
     require(content.rfind('MADEIRA_ONE_SESSION_PER_RUN', 0, k) > content.rfind('A session is already running.', 0, k),
             'a second start after Stop says to restart Madeira, not that a session is running')
-require('Label("Madeira Dock stopped", systemImage: "exclamationmark.triangle.fill")' in new and 'DockInstallers.note' in new and 'DockStartStatus.text(' in library,
+require(('Label("Madeira Dock stopped", systemImage: "exclamationmark.triangle.fill")' in new
+         # get-help-screens-tidy: plain words, the old text with env.MADEIRA_GET_HELP_TIDY = 0
+         or 'Label(PlainWords.on ? L("The game launcher stopped") : "Madeira Dock stopped", systemImage: "exclamationmark.triangle.fill")' in new)
+        and 'DockInstallers.note' in new and 'DockStartStatus.text(' in library,
         'the starting screen shows the Dock status, the one-time-install note, and a stop with its words')
 
 # A stopped Dock start keeps the elapsed-time line: it sits under the title, stopped or not.

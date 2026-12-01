@@ -27,22 +27,36 @@ if [ "${1:-}" = --revert ]; then
     exit 0
 fi
 # A later patch can change lines an earlier one touched (0005 is written against the tree with 0001-0004
-# applied), so a single earlier patch cannot be tested on its own once a later one is in. Find the last
-# patch that is applied (the highest one whose reverse applies cleanly: the patches are a stack, applied
-# in order), report the ones up to it as applied, and apply the rest in order.
-last=-1
+# applied), so a single earlier patch cannot be tested on its own once a later one is in. ml-er2: each
+# patch is still tested, not assumed from its number: the files the patches touch are copied to a scratch
+# directory, and from the highest patch down, a patch whose reverse applies there is applied (and is then
+# reversed in the scratch copy, so the one below it is tested against the tree as it was written for). A
+# patch that is not applied must then apply on the real tree, or the build stops.
+S="$(mktemp -d)"
+trap 'rm -rf "$S"' EXIT
+git -C "$S" init -q
+for p in "${patches[@]}"; do
+    git -C "$S" apply --numstat "$p" | cut -f3-
+done | sort -u | while IFS= read -r f; do
+    if [ -f "$F/$f" ]; then mkdir -p "$S/$(dirname "$f")"; cp "$F/$f" "$S/$f"; fi
+done
+applied=()
 for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
-    if git -C "$F" apply --reverse --check "${patches[$i]}" 2>/dev/null; then last=$i; break; fi
+    applied[$i]=0
+    if git -C "$S" apply --reverse --check "${patches[$i]}" 2>/dev/null; then
+        git -C "$S" apply --reverse "${patches[$i]}"
+        applied[$i]=1
+    fi
 done
 for ((i = 0; i < ${#patches[@]}; i++)); do
     p="${patches[$i]}"
-    if [ $i -le $last ]; then
+    if [ "${applied[$i]}" = 1 ]; then
         echo "fex-patches: $(basename "$p") already applied"
     elif git -C "$F" apply --check "$p" 2>/dev/null; then
         git -C "$F" apply "$p"
         echo "fex-patches: applied $(basename "$p")"
     else
-        echo "fex-patches: $(basename "$p") does not apply on FEX $(git -C "$F" rev-parse --short HEAD)" >&2
+        echo "fex-patches: $(basename "$p") is not applied and does not apply on FEX $(git -C "$F" rev-parse --short HEAD 2>/dev/null)" >&2
         exit 1
     fi
 done

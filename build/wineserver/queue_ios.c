@@ -4339,7 +4339,9 @@ DECL_HANDLER(set_keyboard_repeat)
 struct ios_qdump_ctx
 {
     int            count;
-    struct thread *threads[64];
+    int            cap;      /* ml-erE148: 512, or 64 with env.MADEIRA_SRV_QUEUES_ALL = 0 (as before) */
+    int            missed;   /* ml-erE148: threads past the cap, named in the header line */
+    struct thread *threads[512];
 };
 
 static int ios_qdump_collect( struct process *process, void *arg )
@@ -4347,7 +4349,8 @@ static int ios_qdump_collect( struct process *process, void *arg )
     struct ios_qdump_ctx *ctx = arg;
     struct thread *thread;
     LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
-        if (ctx->count < 64) ctx->threads[ctx->count++] = thread;
+        if (ctx->count < ctx->cap) ctx->threads[ctx->count++] = thread;
+        else ctx->missed++;
     return 0;
 }
 
@@ -4364,9 +4367,18 @@ void ios_dump_msg_queues(void)
 {
     struct ios_qdump_ctx ctx = { 0 };
     int i;
+    /* ml-erE148: Battle.net/Agent and OW2 run 100+ threads; the 64 cap could leave the stuck one out of the
+     * dump (OW2 0.2.91 log: "---- 64 threads ----"). Read once. */
+    static int all = -1;
+    if (all < 0) { const char *e = getenv( "MADEIRA_SRV_QUEUES_ALL" ); all = !(e && e[0] == '0' && !e[1]);  /* "0" only */ }
+    ctx.cap = all ? (int)ARRAY_SIZE( ctx.threads ) : 64;
 
     enum_processes( ios_qdump_collect, &ctx );
-    fprintf( stderr, "[srv-queues] ---- %d threads ----\n", ctx.count );
+    if (ctx.missed && all)   /* "0": the header as before */
+        fprintf( stderr, "[srv-queues] ---- %d threads (ml-erE148: %d more not shown, cap %d) ----\n",
+                 ctx.count, ctx.missed, ctx.cap );
+    else
+        fprintf( stderr, "[srv-queues] ---- %d threads ----\n", ctx.count );
     for (i = 0; i < ctx.count; i++)
     {
         struct thread *t = ctx.threads[i];

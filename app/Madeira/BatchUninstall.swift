@@ -204,7 +204,7 @@ struct BatchResultSheet: View {
 
     /// Removes the selected games one at a time.
     func uninstallSelected() {
-        guard Self.enabled, !running, !selected.isEmpty else { return }
+        guard Self.enabled, !running, !selected.isEmpty, !StorageModel.shared.running else { return }   // (storage-screen) one batch at a time: they share a background task
         let list = SteamGamesModel.shared.games
             .filter { selected.contains($0.id) && Self.eligible($0) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }

@@ -111,8 +111,10 @@ check("Session Manager\\Environment is touched only with MADEIRA_HW_REGISTRY=2 (
       and pub.count("ios_hw_env_value(") == 1 and "ios_hw_env_value(" in env_block
       and pub.count("hwreg_environment(") == 1 and "hwreg_environment(" in env_block)
 hk = func(server, "static HANDLE ios_hw_key( const char *base, const char *subpath )")
-check("ios_hw_key creates each missing level REG_OPTION_VOLATILE (inside the test region)",
-      "NtCreateKey( &key, KEY_ALL_ACCESS, &attr, 0, NULL, REG_OPTION_VOLATILE, NULL )" in hk and hk in region)
+hkl = func(server, "static HANDLE ios_hw_key_levels( const char *base, const char *subpath, int parents_kept )\n{")
+check("ios_hw_key creates each missing level REG_OPTION_VOLATILE (inside the test region; vcrt-parents: through ios_hw_key_levels with parents_kept 0)",
+      "return ios_hw_key_levels( base, subpath, 0 );" in hk and hk in region and hkl in region
+      and "(parents_kept && *end) ? 0 : REG_OPTION_VOLATILE" in hkl)
 check("one [hw-registry] line per session (or the off line)",
       pub.count("wine_log_write(") == 3 and pub.count('"[hw-registry] ') == 3)
 check("the CNTFRQ_EL0 read stays outside the test region (the harness supplies its own)",

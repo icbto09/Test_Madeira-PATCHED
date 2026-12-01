@@ -3707,6 +3707,29 @@ error:
 
 /* create an fd for an anonymous file */
 /* if the function fails the unix fd is closed */
+
+/* Playport-derived fixes (pack pp-unix-fixes, credit: the Playport authors, GPL-3.0-or-later).
+ * env.MADEIRA_PP_OFF = all, or a comma list of fix names, turns them off. */
+static int pp_fix_on_slow( const char *name )
+{
+    const char *e = getenv( "MADEIRA_PP_OFF" ), *p;
+    size_t n = strlen( name );
+
+    if (!e || !*e) return 1;
+    if (!strcmp( e, "all" )) return 0;
+    for (p = e; *p; )
+    {
+        const char *q = strchr( p, ',' );
+        size_t l = q ? (size_t)(q - p) : strlen( p );
+
+        if (l == n && !strncmp( p, name, n )) return 0;
+        if (!q) break;
+        p = q + 1;
+    }
+    return 1;
+}
+#define PP_FIX_ON(name) ({ static int v_ = -1; if (v_ < 0) v_ = pp_fix_on_slow( name ); v_; })
+
 struct fd *create_anonymous_fd( const struct fd_ops *fd_user_ops, int unix_fd, struct object *user,
                                 unsigned int options )
 {
@@ -3719,8 +3742,14 @@ struct fd *create_anonymous_fd( const struct fd_ops *fd_user_ops, int unix_fd, s
         fd->options = options;
 #ifdef WINE_IOS
         /* iOS: all fds must be non-blocking since we use busy-polling
-         * instead of epoll/kqueue. Handlers already handle EWOULDBLOCK. */
-        fcntl( unix_fd, F_SETFL, O_NONBLOCK );
+         * instead of epoll/kqueue. Handlers already handle EWOULDBLOCK.
+         * SCM_RIGHTS aliases the sender's open file description: importing
+         * stderr must not clear wine_host_init's O_APPEND on the shared log.
+         * Preserve existing flags when queried; on query failure, fall back
+         * to O_NONBLOCK alone for the busy-polling non-blocking requirement. */
+        int flags = PP_FIX_ON( "fd-flags" ) ? fcntl( unix_fd, F_GETFL ) : -1;   /* env.MADEIRA_PP_OFF = fd-flags */
+        if (flags != -1) fcntl( unix_fd, F_SETFL, flags | O_NONBLOCK );
+        else fcntl( unix_fd, F_SETFL, O_NONBLOCK );
 #endif
         return fd;
     }

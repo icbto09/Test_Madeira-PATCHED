@@ -122,6 +122,7 @@ import GameController
             MainActor.assumeIsolated { self?.handle(command) }
         }
         installTouchWatch()
+        watchClaim()
         LogStore.shared.log("[pad-highlight] on")
     }
 
@@ -518,6 +519,55 @@ import GameController
             if onTabPage { search?() }
         default: break
         }
+    }
+
+    // MARK: Claim on the window (pad-claim-recheck)
+
+    /// The window's claim on game-controller events keeps the stick out of iPadOS's own focus (it walks
+    /// to a text field and the keyboard opens) and keeps the pad's values coming to Madeira. It was
+    /// made once at start (installTouchWatch, which needs a key window), and again only on the first
+    /// press, which never comes if the claim is missing: no key window yet at start meant no claim for
+    /// good (Matrix, 0.2.100, iPad17,1: "menus do not respond, the left stick opens the keyboard";
+    /// UNPROVEN as his cause). Now it is retried until a key window exists, and made again when a scene
+    /// becomes active or a controller connects. env.MADEIRA_PAD_CLAIM_RECHECK = 0: as in 0.2.100.
+    private var claimBag: [NSObjectProtocol] = []
+    private var claimRetrying = false
+    private var claimTries = 0
+    private func watchClaim() {
+        guard PadClaimRecheck.on, claimBag.isEmpty else { return }
+        for name in [UIScene.didActivateNotification, Notification.Name.GCControllerDidConnect] {
+            claimBag.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.claimWindow("scene or controller change") }
+            })
+        }
+        claimWindow("start")
+    }
+    private func claimWindow(_ why: String) {
+        guard PadClaimRecheck.on else { return }
+        let key = UIApplication.shared.phoneScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).first { $0.isKeyWindow && $0.windowLevel == .normal && $0.rootViewController != nil }
+        guard let window = key else {
+            claimTries += 1
+            if claimTries == 1 {
+                LogStore.shared.log("[pad-claim] no key window at \(why): trying again every 0.5 s (env.MADEIRA_PAD_CLAIM_RECHECK = 0 turns this off)")
+            }
+            if !claimRetrying, claimTries <= 40 {
+                claimRetrying = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    MainActor.assumeIsolated { self?.claimRetrying = false; self?.claimWindow(why) }
+                }
+            }
+            return
+        }
+        func claimed() -> Bool {
+            if #available(iOS 18.0, *) { return window.interactions.contains { $0 is GCEventInteraction } }
+            return true
+        }
+        let had = claimed()
+        GamepadEventClaim.install(on: window)
+        installTouchWatch()
+        if !had, claimed() { LogStore.shared.log("[pad-claim] claimed controller events on the key window (\(why), \(claimTries) retries)") }
+        claimTries = 0
     }
 
     // MARK: Touch
@@ -965,6 +1015,11 @@ enum PadPopKeep {
 /// (pad-focus-hold) See View.padFocusHold. Read once.
 enum PadFocusHold {
     static let on = MadeiraConfig.flag("MADEIRA_PAD_FOCUS_HOLD")
+}
+
+/// (pad-claim-recheck) See PadHighlight.watchClaim. Read once.
+enum PadClaimRecheck {
+    static let on = MadeiraConfig.flag("MADEIRA_PAD_CLAIM_RECHECK")
 }
 
 enum StockApple {

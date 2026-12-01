@@ -165,8 +165,7 @@ emulated_entry(const char *name)
     static LONG cs_ready;
     void *proc;
 
-    if (InterlockedCompareExchange(&cs_ready, 1, 0) == 0)
-        InitializeCriticalSection(&cs);
+    d3d9shim_cs_once(&cs, &cs_ready); /* ml-erE211 */
     EnterCriticalSection(&cs);
     if (!emulated_module) {
         emulated_module = LoadLibraryA("d3d9-emulated.dll");

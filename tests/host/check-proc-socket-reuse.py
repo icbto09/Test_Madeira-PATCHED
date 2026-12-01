@@ -57,6 +57,7 @@ harness = r'''
 #include <stdint.h>
 typedef uintptr_t ULONG_PTR;
 typedef int BOOL;
+typedef int32_t LONG;   /* ml-erE039: the slot's per-process thread count */
 #define TRUE 1
 #define FALSE 0
 #define FDT_MASTER 1
@@ -91,9 +92,10 @@ int main( void )
     {
         ios_register_proc_socket( PEB( i ), 10 + i );
         if (slot_of( PEB( i ) ) < 0 || ios_proc_sockets[slot_of( PEB( i ) )].fd != 10 + i) ok = 0;
+        else if (ios_proc_sockets[slot_of( PEB( i ) )].nb_threads != 1) ok = 0;   /* ml-erE039: the boot thread */
         exit_child( PEB( i ) );
     }
-    check( ok, "500 children, one after another, each get a slot and are found by their PEB" );
+    check( ok, "500 children, one after another, each get a slot (thread count 1) and are found by their PEB" );
     check( ios_proc_socket_count <= IOS_MAX_PROC_SOCKETS && ios_proc_socket_count == 1, "the high-water mark stays small when one child lives at a time" );
     check( full_logs == 0, "no 'table FULL' while at most one child lived" );
 
