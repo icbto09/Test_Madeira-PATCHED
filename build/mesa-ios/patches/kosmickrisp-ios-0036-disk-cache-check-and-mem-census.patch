@@ -1,0 +1,313 @@
+KosmicKrisp: disk cache self-test, and a [kk-mem] memory census
+
+Madeira, 2026-12-01. MIT, like Mesa.
+
+PRAGMATA through vkd3d-proton got to its last load before the main menu and was killed
+at 8.2 GB, the app's limit on an iPhone with the A20 Pro. Two things to find out:
+
+1. The disk shader cache (0007) printed "on", yet 38000 compiles over three launches
+   got no hit, so every launch compiles every pipeline again. Mesa makes only the last
+   level of the cache folder, and when making it or mapping its index fails it still
+   returns a cache that quietly stores nothing. Make the whole folder path first, then
+   store a small entry, wait for the writer thread and read it back:
+   "[kk-disk-cache] self-test: written and read back" / "entry from an earlier launch
+   read back -- cache persists" / "FAILED: nothing stored".
+
+2. About half of the 8.2 GB was not CPU heap. "[kk-mem]", at most every 10 s when
+   something changed: live Metal heaps made by kk_alloc_bo (every VkDeviceMemory and
+   internal buffer), live shaders and the MSL text each keeps for the pipeline cache,
+   MTLDevice.currentAllocatedSize (which also counts pipeline code and textures), and
+   what iOS still allows. MADEIRA_KK_MEM_LOG=0 turns the lines off.
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -11,7 +11,11 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
++#include "util/os_time.h"
++#include "util/u_atomic.h"
+ #include "util/u_memory.h"
++#include <stdlib.h>
++#include <string.h>
+ 
+ #if DETECT_OS_APPLE
+ #include <mach/mach_init.h>
+@@ -91,6 +95,91 @@
+            stage, (unsigned long long)(size_B >> 20), avail_MB, gap_MB, gap_at);
+ }
+ 
++/* Madeira [kk-mem] census (kosmickrisp-ios-0036). PRAGMATA through vkd3d-proton
++ * reached 8.2 GB on an iPhone and was killed; about half of it was not CPU heap,
++ * and the driver had made ~38000 pipelines. This says which part is large: the
++ * Metal heaps behind every VkDeviceMemory and internal buffer, the shaders (each
++ * holds its Metal pipeline objects and its MSL text for the pipeline cache), and
++ * MTLDevice.currentAllocatedSize, which also counts pipeline code and textures.
++ * MADEIRA_KK_MEM_LOG=0 turns the lines off. */
++static struct {
++   int64_t bo_bytes, bo_peak, shader_msl, shader_msl_peak;
++   int32_t bos, shaders, shaders_peak;
++   int64_t last_ns;
++   int32_t changed;
++   int on; /* -1 unknown */
++} kk_mc = { .on = -1 };
++
++static bool
++kk_mem_census_on(void)
++{
++   if (kk_mc.on < 0) {
++      const char *e = getenv("MADEIRA_KK_MEM_LOG");
++      kk_mc.on = (e && !strcmp(e, "0")) ? 0 : 1;
++   }
++   return kk_mc.on == 1;
++}
++
++static void
++kk_mc_max(int64_t *slot, int64_t v)
++{
++   int64_t cur = p_atomic_read(slot);
++   while (v > cur) {
++      int64_t seen = p_atomic_cmpxchg(slot, cur, v);
++      if (seen == cur)
++         break;
++      cur = seen;
++   }
++}
++
++void
++kk_mem_census_tick(struct kk_device *dev)
++{
++   if (!kk_mem_census_on())
++      return;
++   p_atomic_set(&kk_mc.changed, 1);
++   int64_t now = os_time_get_nano();
++   int64_t last = p_atomic_read(&kk_mc.last_ns);
++   if (last && now - last < 10000000000ll)
++      return;
++   if (p_atomic_cmpxchg(&kk_mc.last_ns, last, now) != last)
++      return;
++   if (!p_atomic_xchg(&kk_mc.changed, 0))
++      return;
++   unsigned long long avail_MB = 0;
++#if DETECT_OS_APPLE && TARGET_OS_IPHONE
++   avail_MB = (unsigned long long)os_proc_available_memory() >> 20;
++#endif
++   uint64_t mtl = dev ? mtl_device_current_allocated_size(dev->mtl_handle) : 0;
++   fprintf(stderr,
++           "[kk-mem] heaps %lld MiB in %d (peak %lld MiB) | shaders %d (peak %d), "
++           "their MSL text %lld MiB (peak %lld MiB) | Metal device allocated %llu MiB | "
++           "iOS allows %llu MiB more (off: MADEIRA_KK_MEM_LOG=0)\n",
++           (long long)(p_atomic_read(&kk_mc.bo_bytes) >> 20), (int)p_atomic_read(&kk_mc.bos),
++           (long long)(p_atomic_read(&kk_mc.bo_peak) >> 20),
++           (int)p_atomic_read(&kk_mc.shaders), (int)p_atomic_read(&kk_mc.shaders_peak),
++           (long long)(p_atomic_read(&kk_mc.shader_msl) >> 20),
++           (long long)(p_atomic_read(&kk_mc.shader_msl_peak) >> 20),
++           (unsigned long long)(mtl >> 20), avail_MB);
++}
++
++void
++kk_mem_census_shader(struct kk_device *dev, int delta, int64_t msl_bytes)
++{
++   if (!kk_mem_census_on())
++      return;
++   int32_t n = p_atomic_add_return(&kk_mc.shaders, delta);
++   int32_t peak = p_atomic_read(&kk_mc.shaders_peak);
++   while (n > peak) {
++      int32_t seen = p_atomic_cmpxchg(&kk_mc.shaders_peak, peak, n);
++      if (seen == peak)
++         break;
++      peak = seen;
++   }
++   kk_mc_max(&kk_mc.shader_msl_peak, p_atomic_add_return(&kk_mc.shader_msl, msl_bytes));
++   kk_mem_census_tick(dev);
++}
++
+ VkResult
+ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+             uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)
+@@ -156,6 +245,13 @@
+ 
+    kk_device_add_heap_to_residency_set(dev, handle);
+ 
++   if (kk_mem_census_on()) {
++      bo->census = true;
++      p_atomic_inc(&kk_mc.bos);
++      kk_mc_max(&kk_mc.bo_peak, p_atomic_add_return(&kk_mc.bo_bytes, (int64_t)size_B));
++      kk_mem_census_tick(dev);
++   }
++
+    *bo_out = bo;
+    return result;
+ 
+@@ -182,6 +278,12 @@
+    if (bo->mtl_handle)
+       mtl_release(bo->mtl_handle);
+ 
++   if (bo->census) {
++      p_atomic_dec(&kk_mc.bos);
++      p_atomic_add(&kk_mc.bo_bytes, -(int64_t)bo->size_B);
++      kk_mem_census_tick(dev);
++   }
++
+    FREE(bo);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -23,6 +23,7 @@
+    uint64_t size_B;
+    uint64_t gpu; // GPU address
+    void *cpu;    // CPU address
++   bool census;  // Madeira: counted by kk_alloc_bo in the [kk-mem] census
+ };
+ 
+ struct kk_ptr {
+@@ -45,4 +46,10 @@
+ 
+ void kk_bo_set_label(struct kk_bo *bo, const char *label);
+ 
++/* Madeira [kk-mem] census (kosmickrisp-ios-0036): live Metal heaps made by
++ * kk_alloc_bo, live shaders and the MSL text they keep, next to what Metal and
++ * iOS report. A line at most every 10 s, when something changed. */
++void kk_mem_census_shader(struct kk_device *dev, int delta, int64_t msl_bytes);
++void kk_mem_census_tick(struct kk_device *dev);
++
+ #endif /* KK_BO_H */
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -20,9 +20,12 @@
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+ #include "util/disk_cache.h"
++#include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include "util/mesa-blake3.h"
+ #include "git_sha1.h"
+ 
+@@ -1017,6 +1020,28 @@
+    /* Detroit-sized games build ~100k pipelines; Mesa's default cap is 1G. */
+    setenv("MESA_SHADER_CACHE_MAX_SIZE", "4G", 0);
+ 
++   /* Madeira (kosmickrisp-ios-0036): Mesa makes only the last level of the
++    * cache folder and, when anything fails, still returns a cache object that
++    * quietly stores nothing, which printed "on" above while PRAGMATA got no hit
++    * in 38000 compiles over three launches. Make the whole path here, then
++    * prove the cache stores and returns an entry (see below). */
++   const char *kk_cache_dir = getenv("MESA_SHADER_CACHE_DIR");
++   if (kk_cache_dir && *kk_cache_dir) {
++      char path[1024];
++      if (snprintf(path, sizeof(path), "%s", kk_cache_dir) < (int)sizeof(path)) {
++         for (char *c = path + 1; *c; c++) {
++            if (*c != '/')
++               continue;
++            *c = '\0';
++            mkdir(path, 0755);
++            *c = '/';
++         }
++         if (mkdir(path, 0755) != 0 && errno != EEXIST)
++            fprintf(stderr, "[kk-disk-cache] could not make %s: %s\n", path,
++                    strerror(errno));
++      }
++   }
++
+    /* Key on the 32-byte digest made above (driver_build_sha is only
+     * VK_UUID_SIZE bytes, too short for _mesa_blake3_format). */
+    char timestamp[BLAKE3_HEX_LEN];
+@@ -1028,6 +1053,35 @@
+            getenv("MESA_SHADER_CACHE_DIR") ? getenv("MESA_SHADER_CACHE_DIR")
+                                            : "(default)",
+            getenv("MESA_SHADER_CACHE_MAX_SIZE"));
++
++   /* Self-test: store a small entry, wait for the writer thread, read it back.
++    * A cache whose folder could not be made or whose index could not be mapped
++    * accepts the put and returns nothing. */
++   if (pdev->vk.disk_cache) {
++      static const char probe[] = "madeira kk disk cache self-test";
++      cache_key key;
++      disk_cache_compute_key(pdev->vk.disk_cache, probe, sizeof(probe), key);
++      size_t got_size = 0;
++      void *got = disk_cache_get(pdev->vk.disk_cache, key, &got_size);
++      bool was_there = got != NULL;
++      free(got);
++      if (!was_there) {
++         disk_cache_put(pdev->vk.disk_cache, key, probe, sizeof(probe), NULL);
++         disk_cache_wait_for_idle(pdev->vk.disk_cache);
++         got = disk_cache_get(pdev->vk.disk_cache, key, &got_size);
++      } else {
++         got = malloc(1);
++      }
++      const char *dir = getenv("MESA_SHADER_CACHE_DIR");
++      fprintf(stderr,
++              "[kk-disk-cache] self-test: %s (folder %s%s)\n",
++              was_there ? "entry from an earlier launch read back -- cache persists"
++              : got ? "written and read back -- next launch should hit"
++                    : "FAILED: nothing stored, so no launch will reuse shaders",
++              dir ? dir : "(default)",
++              dir && access(dir, W_OK) != 0 ? ", not writable" : "");
++      free(got);
++   }
+ #endif
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -964,12 +964,27 @@
+ 
+ static const struct vk_shader_ops kk_shader_ops;
+ 
++/* Madeira [kk-mem] census: bytes of MSL text a shader keeps for serialization. */
++static int64_t
++kk_shader_msl_bytes(const struct kk_shader *shader)
++{
++   int64_t n = 0;
++   for (unsigned i = 0; i < MESA_SHADER_STAGES; i++)
++      if (shader->msl_data[i].code)
++         n += (int64_t)strlen(shader->msl_data[i].code) + 1;
++   if (shader->gs_main.code)
++      n += (int64_t)strlen(shader->gs_main.code) + 1;
++   return n;
++}
++
+ static void
+ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+                   const VkAllocationCallbacks *pAllocator)
+ {
+    struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+ 
++   kk_mem_census_shader(dev, -1, -kk_shader_msl_bytes(shader));
++
+    struct kk_pipeline_handles *pipe = &shader->pipeline;
+ 
+    if (shader->info.stage == MESA_SHADER_COMPUTE) {
+@@ -2073,6 +2088,13 @@
+                                         enabled_features, pAllocator,
+                                         shaders_out);
+    kk_ct_end(KK_CT_NEW, t0);
++   if (r == VK_SUCCESS) {
++      struct kk_device *dev = container_of(device, struct kk_device, vk);
++      for (uint32_t i = 0; i < shader_count; i++)
++         if (shaders_out[i])
++            kk_mem_census_shader(dev, 1,
++               kk_shader_msl_bytes(container_of(shaders_out[i], struct kk_shader, vk)));
++   }
+    return r;
+ }
+ 
+@@ -2199,6 +2221,9 @@
+    VkResult r = kk_deserialize_shader_impl(vk_dev, blob, binary_version,
+                                            pAllocator, shader_out);
+    kk_ct_end(KK_CT_HIT, t0);
++   if (r == VK_SUCCESS && *shader_out)
++      kk_mem_census_shader(container_of(vk_dev, struct kk_device, vk), 1,
++         kk_shader_msl_bytes(container_of(*shader_out, struct kk_shader, vk)));
+    return r;
+ }
+ 

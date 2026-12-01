@@ -75,4 +75,10 @@ licence (MIT).
   topologies, `geometryShader` advertised. 26.3.1 has none, and vkd3d-proton's VS/GS/FS pipelines
   failed to compile. One diff against 26.3.1 + 0001-0034; differs from upstream only where
   Madeira's 0008, 0014 and 0019 changed the same code (see the patch header).
+- `kosmickrisp-ios-0036-disk-cache-check-and-mem-census.patch` (fork, PRAGMATA): makes the whole
+  disk cache folder path and self-tests the cache at start ("[kk-disk-cache] self-test: ..."),
+  since 0007's cache printed "on" but PRAGMATA got no hit in 38000 compiles over three launches;
+  and a "[kk-mem]" line (at most every 10 s) with live Metal heaps, live shaders and their MSL
+  text, MTLDevice.currentAllocatedSize and what iOS still allows. `MADEIRA_KK_MEM_LOG=0` turns
+  the census off.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
