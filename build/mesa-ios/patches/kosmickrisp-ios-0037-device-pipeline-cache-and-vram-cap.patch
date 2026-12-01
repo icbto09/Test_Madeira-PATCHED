@@ -1,0 +1,122 @@
+KosmicKrisp: a device pipeline cache (so the disk cache is used), and MADEIRA_KK_VRAM_MB
+
+Madeira, 2026-12-01. MIT, like Mesa.
+
+1. 0036's self-test showed the disk shader cache works and persists, yet PRAGMATA through
+   vkd3d-proton still compiled ~7000 pipelines on every launch with no cache hit. Mesa's
+   pipeline code reaches the disk cache only through the VkPipelineCache the app passes or
+   the device's mem_cache, and KosmicKrisp never made mem_cache; vkd3d-proton usually passes
+   no VkPipelineCache. Make it at device creation, with weak references as NVK does (a
+   shader still goes away with its last pipeline), and destroy it last.
+
+2. MADEIRA_KK_VRAM_MB = N (256 or more) reports a GPU heap of N MiB and a budget no larger,
+   instead of Metal's recommended working set (8 GB on an iPhone with the A20 Pro: the app's
+   whole memory limit). PRAGMATA at its lowest settings held 4.5 GB of Metal heaps
+   ([kk-mem], 0036) and was killed at 8.2 GB. Through DXVK's DXGI this is the adapter's
+   DedicatedVideoMemory and the QueryVideoMemoryInfo budget. Unset: as before.
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -314,6 +314,24 @@
+       dev->has_queue = true;
+    }
+ 
++   /* Madeira (kosmickrisp-ios-0037): Mesa's pipeline code looks shaders up in
++    * the VkPipelineCache the app passes, else in dev->vk.mem_cache, and only
++    * through one of those in the disk cache. KosmicKrisp never made mem_cache,
++    * so a pipeline made without a VkPipelineCache (vkd3d-proton's usual case)
++    * was never looked up or stored on disk: PRAGMATA compiled ~7000 pipelines
++    * again on every launch with the disk cache working ("cache-hit 0"). Weak
++    * references, as NVK does: a shader still goes away with its last pipeline. */
++   {
++      struct vk_pipeline_cache_create_info cache_info = {
++         .weak_ref = true,
++      };
++      dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
++      if (dev->vk.mem_cache == NULL) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto fail_mem_cache;
++      }
++   }
++
+    result = kk_device_init_meta(dev);
+    if (result != VK_SUCCESS)
+       goto fail_mem_cache;
+@@ -348,6 +366,10 @@
+ fail_meta:
+    kk_device_finish_meta(dev);
+ fail_mem_cache:
++   if (dev->vk.mem_cache) {
++      vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
++      dev->vk.mem_cache = NULL;
++   }
+    if (dev->has_queue) {
+       kk_queue_finish(dev, &dev->queue);
+       dev->has_queue = false;
+@@ -389,6 +411,12 @@
+    if (dev->heap)
+       kk_destroy_bo(dev, dev->heap);
+ 
++   /* Madeira 0037: after everything that may hold shaders (meta, lib). */
++   if (dev->vk.mem_cache) {
++      vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
++      dev->vk.mem_cache = NULL;
++   }
++
+    if (dev->has_queue) {
+       kk_queue_finish(dev, &dev->queue);
+       dev->has_queue = false;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1098,12 +1098,35 @@
+ #endif
+ }
+ 
++/* Madeira (kosmickrisp-ios-0037): MADEIRA_KK_VRAM_MB = N reports a GPU heap of
++ * N MiB, and a budget no larger, instead of Metal's recommended working set
++ * (8 GB on an iPhone with the A20 Pro, which is also the app's whole memory
++ * limit). Games size their texture streaming and memory pools from these: PRAGMATA
++ * through vkd3d-proton held 4.5 GB of Metal heaps at its lowest settings and was
++ * killed at the 8.2 GB limit. Through DXVK's DXGI this is DedicatedVideoMemory and
++ * the QueryVideoMemoryInfo budget; Madeira's own vram-mb does the same for DXMT. */
++static uint64_t
++kk_vram_cap_B(void)
++{
++   static int64_t cap = -1;
++   if (cap < 0) {
++      const char *e = getenv("MADEIRA_KK_VRAM_MB");
++      long long mb = e ? atoll(e) : 0;
++      cap = mb >= 256 ? (int64_t)mb << 20 : 0;
++      if (cap)
++         fprintf(stderr, "[kk-vram] GPU heap and budget capped at %lld MiB (MADEIRA_KK_VRAM_MB)\n", mb);
++   }
++   return (uint64_t)cap;
++}
++
+ static uint64_t
+ kk_get_sysmem_heap_size(struct kk_physical_device *pdev)
+ {
+    /* Report the recommended Metal working set size as the GPU heap size. This
+     * is a fixed percent of the total available system memory. */
+-   return mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
++   uint64_t size = mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
++   uint64_t cap = kk_vram_cap_B();
++   return cap && cap < size ? cap : size;
+ }
+ 
+ static uint64_t
+@@ -1136,8 +1159,11 @@
+    /* Budget is calculated using the default Mesa logic, based on available
+     * system memory. Available memory is reduced to 90% to avoid thrashing. */
+    const float available_percent = 0.9f;
+-   return vk_physical_device_heap_budget_from_system(
++   uint64_t budget = vk_physical_device_heap_budget_from_system(
+       &pdev->vk, available_percent, heap_size, used);
++   /* Madeira 0037: with MADEIRA_KK_VRAM_MB the heap size above is the cap; the
++    * budget never exceeds it. */
++   return MIN2(budget, heap_size);
+ }
+ 
+ static void

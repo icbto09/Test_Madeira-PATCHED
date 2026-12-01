@@ -81,4 +81,9 @@ licence (MIT).
   and a "[kk-mem]" line (at most every 10 s) with live Metal heaps, live shaders and their MSL
   text, MTLDevice.currentAllocatedSize and what iOS still allows. `MADEIRA_KK_MEM_LOG=0` turns
   the census off.
+- `kosmickrisp-ios-0037-device-pipeline-cache-and-vram-cap.patch` (fork, PRAGMATA): KosmicKrisp
+  never made the device's pipeline cache, so pipelines made without a VkPipelineCache (vkd3d-proton's
+  usual case) never reached the disk cache; it is now made (weak references, as NVK). And
+  `MADEIRA_KK_VRAM_MB` = N caps the reported GPU heap and budget at N MiB (default: Metal's
+  recommended working set, 8 GB on an A20 Pro iPhone).
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
