@@ -36,6 +36,27 @@ fi
 rm -rf "$DERIVED" "$DIST/Payload"
 mkdir -p "$DIST"
 
+# Fork: the version shown in Settings and in the app. The project file says 0.2.0 (5); the nightlies
+# get their number from the developer's own packaging, which is not in the source. Use the nightly this
+# tree was made from (FORK-SOURCE-INFO.txt, "Madeira Nightly 0.2.181.ipa ... build 181") and, as the
+# build number, "<nightly build>.<CI run number>" (CFBundleVersion takes up to three integers), so each
+# CI build can be told apart: 0.2.181 (181.12). MADEIRA_VERSION / MADEIRA_BUILD_NUMBER override.
+VERSION_ARGS=()
+SRC_INFO="$ROOT/FORK-SOURCE-INFO.txt"
+VERSION="${MADEIRA_VERSION:-}"
+NIGHTLY_BUILD=""
+if [[ -f "$SRC_INFO" ]]; then
+  [[ -n "$VERSION" ]] || VERSION=$(sed -nE '1s/^Source for: Madeira Nightly ([0-9]+(\.[0-9]+)*)\.ipa.*/\1/p' "$SRC_INFO")
+  NIGHTLY_BUILD=$(sed -nE '1s/.*[(, ]build ([0-9]+)\).*/\1/p' "$SRC_INFO")
+fi
+BUILD_NUMBER="${MADEIRA_BUILD_NUMBER:-}"
+if [[ -z "$BUILD_NUMBER" && -n "$NIGHTLY_BUILD" ]]; then
+  BUILD_NUMBER="$NIGHTLY_BUILD${GITHUB_RUN_NUMBER:+.$GITHUB_RUN_NUMBER}"
+fi
+[[ -z "$VERSION" ]] || VERSION_ARGS+=("MARKETING_VERSION=$VERSION")
+[[ -z "$BUILD_NUMBER" ]] || VERSION_ARGS+=("CURRENT_PROJECT_VERSION=$BUILD_NUMBER")
+echo "version: ${VERSION:-from the project} (${BUILD_NUMBER:-from the project})"
+
 xcodebuild \
   -project "$ROOT/app/Madeira.xcodeproj" \
   -scheme Madeira \
@@ -47,6 +68,7 @@ xcodebuild \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY='' \
+  ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"} \
   build
 
 [[ -d "$APP" ]] || { echo "ERROR: xcodebuild succeeded but Madeira.app is missing" >&2; exit 1; }
