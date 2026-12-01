@@ -88,4 +88,8 @@ licence (MIT).
   recommended working set, 8 GB on an A20 Pro iPhone).
 - `kosmickrisp-ios-0038-mem-census-by-use.patch` (fork, PRAGMATA): "[kk-mem] heaps by use": app
   memory, descriptor pools, command buffers, other; and a line per descriptor pool of 16 MiB or more.
+- `kosmickrisp-ios-0039-smaller-descriptors.patch` (fork, PRAGMATA): 32-byte sampled-image
+  descriptors (VK_EXT_custom_border_color no longer offered; pipeline cache key changes), pool
+  sizes of 4096+ descriptors charged at their own stride, and host-only pools in CPU memory.
+  `MADEIRA_KK_TIGHT_POOLS=0` turns off the last two.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.

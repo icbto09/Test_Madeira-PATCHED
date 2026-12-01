@@ -1,0 +1,335 @@
+KosmicKrisp: 32-byte sampled-image descriptors, tight and host-only descriptor pools
+
+Madeira, 2026-12-01. MIT, like Mesa.
+
+PRAGMATA keeps four D3D12 descriptor heaps of 1,000,000 descriptors, and
+vkd3d-proton gives each a descriptor pool. 0038 measured 523 MiB of GPU memory in
+those pools when iOS killed the game at the main menu ("descriptor pool of 122
+MiB", four times). Three things made them that big, and this patch changes all
+three:
+
+- A sampled-image descriptor was 64 bytes; half of it was a custom border colour
+  that shaders only read with VK_EXT_custom_border_color, which KosmicKrisp only
+  offers under MESA_KK_EXPERIMENTAL=custom_border. It is now 32 bytes
+  (KK_MAX_DESCRIPTOR_SIZE 32) and the extension and border_color_swizzle are not
+  offered. The pipeline cache key changes, so shaders compile once again.
+- Mesa charges every descriptor of a pool at the pool's largest alignment, so
+  16-byte buffer descriptors cost 64. A pool size of 4096 or more descriptors
+  now costs its own stride plus padding for 64 bindings.
+- A pool made with VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT (vkd3d-proton's
+  non-shader-visible heaps) is never read by the GPU, so it is anonymous CPU
+  memory that iOS fills in as it is used, not a Metal buffer.
+
+MADEIRA_KK_TIGHT_POOLS=0 puts back Mesa's pool sizing and Metal host-only pools
+(the 32-byte descriptor stays). The "[kk-mem] descriptor pool" line now gives
+the size, where it lives, Mesa's size and each pool size's type, count and stride.
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index a90af83..9392375 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -9,6 +9,9 @@
+ 
+ #include "util/u_atomic.h"
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
+ 
+ #include "kk_bo.h"
+ #include "kk_buffer.h"
+@@ -117,11 +120,8 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+          assert(desc[0].clamp_0_sampler_index_or_negative >= 0 &&
+                 "we have a border colour");
+ 
+-         static_assert(sizeof(desc[0].border) == sizeof(sampler->custom_border),
+-                       "fixed format");
+-
+-         memcpy(desc[0].border, sampler->custom_border.uint32,
+-                sizeof(sampler->custom_border));
++         /* Madeira 0039: the descriptor has no border colour any more and
++          * VK_EXT_custom_border_color is not offered, so this is unreachable. */
+       }
+    }
+ 
+@@ -461,6 +461,8 @@ kk_destroy_descriptor_pool(struct kk_device *dev,
+ 
+    if (pool->bo != NULL)
+       kk_destroy_bo(dev, pool->bo);
++   if (pool->host_mem != NULL)
++      munmap(pool->host_mem, pool->size_B);
+ 
+    vk_object_free(&dev->vk, pAllocator, pool);
+ }
+@@ -499,7 +501,22 @@ kk_CreateDescriptorPool(VkDevice _device,
+       max_align = MAX2(max_align, alignment);
+    }
+ 
+-   uint64_t mem_size = 0;
++   /* Madeira 0039: Mesa sizes every descriptor of a pool at the pool's
++    * largest alignment, because a set may pad before each binding. vkd3d-proton
++    * gives each D3D12 heap one pool of a few bindings with a million
++    * descriptors each, where that padding is almost all of the pool (a
++    * 16-byte buffer descriptor charged at 64). For a pool size of 4096 or more
++    * descriptors, charge its own stride plus padding for 64 bindings.
++    * MADEIRA_KK_TIGHT_POOLS=0 puts back Mesa's sizing and the GPU host-only
++    * pools. */
++   static int kk_tight_pools = -1;
++   if (kk_tight_pools < 0) {
++      const char *e = getenv("MADEIRA_KK_TIGHT_POOLS");
++      kk_tight_pools = !(e && e[0] == '0');
++   }
++
++   uint64_t mem_size = 0, mesa_size = 0;
++   char sizes_said[256] = "";
+    for (unsigned i = 0; i < pCreateInfo->poolSizeCount; ++i) {
+       const VkMutableDescriptorTypeListEXT *type_list = NULL;
+       if (pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+@@ -509,8 +526,20 @@ kk_CreateDescriptorPool(VkDevice _device,
+       uint32_t stride, alignment;
+       kk_descriptor_stride_align_for_type(pCreateInfo->pPoolSizes[i].type,
+                                           type_list, &stride, &alignment);
+-      mem_size +=
+-         MAX2(stride, max_align) * pCreateInfo->pPoolSizes[i].descriptorCount;
++      const uint64_t count = pCreateInfo->pPoolSizes[i].descriptorCount;
++      const uint64_t mesa = (uint64_t)MAX2(stride, max_align) * count;
++      mesa_size += mesa;
++      if (kk_tight_pools && count >= 4096)
++         mem_size += (uint64_t)stride * count + (uint64_t)max_align * 64;
++      else
++         mem_size += mesa;
++
++      size_t used = strlen(sizes_said);
++      if (used + 40 < sizeof(sizes_said))
++         snprintf(sizes_said + used, sizeof(sizes_said) - used,
++                  "%stype %d x %llu at %u B", i ? ", " : "",
++                  (int)pCreateInfo->pPoolSizes[i].type,
++                  (unsigned long long)count, stride);
+    }
+ 
+    /* Individual descriptor sets are aligned to the min UBO alignment to
+@@ -522,31 +551,62 @@ kk_CreateDescriptorPool(VkDevice _device,
+     * into maxSets pieces and align each one of them to 32B.
+     */
+    mem_size += kk_min_cbuf_alignment() * pCreateInfo->maxSets;
+-
+-   if (mem_size) {
++   mesa_size += kk_min_cbuf_alignment() * pCreateInfo->maxSets;
++
++   const bool host_only =
++      kk_tight_pools &&
++      (pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT);
++
++   if (mem_size && host_only) {
++      /* Madeira 0039: see kk_descriptor_pool::host_mem. */
++      const uint64_t page = 16384;
++      pool->size_B = (mem_size + page - 1) & ~(page - 1);
++      void *m = mmap(NULL, pool->size_B, PROT_READ | PROT_WRITE,
++                     MAP_PRIVATE | MAP_ANON, -1, 0);
++      if (m == MAP_FAILED) {
++         pool->size_B = 0;
++         kk_destroy_descriptor_pool(dev, pAllocator, pool);
++         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++      pool->host_mem = m;
++      pool->base_cpu = m;
++      pool->base_gpu = (uint64_t)(uintptr_t)m;
++      util_vma_heap_init(&pool->heap, pool->base_gpu, pool->size_B);
++   } else if (mem_size) {
+       result = kk_alloc_bo(dev, &dev->vk.base, mem_size, 0u, &pool->bo);
+       if (result != VK_SUCCESS) {
+          kk_destroy_descriptor_pool(dev, pAllocator, pool);
+          return result;
+       }
+       kk_bo_census_kind(pool->bo, KK_CENSUS_DESCRIPTORS);
+-      /* Madeira 0038: a big pool is worth one line (vkd3d-proton sizes its
+-       * pools from the game's descriptor heaps). */
+-      static int kk_big_pools_said;
+-      if (mem_size >= (16ull << 20) && p_atomic_inc_return(&kk_big_pools_said) <= 24)
+-         fprintf(stderr, "[kk-mem] descriptor pool of %llu MiB: %u sets, %u pool sizes\n",
+-                 (unsigned long long)(pool->bo->size_B >> 20), pCreateInfo->maxSets,
+-                 pCreateInfo->poolSizeCount);
+ 
+       /* The BO may be larger thanks to GPU page alignment.  We may as well
+        * make that extra space available to the client.
+        */
+       assert(pool->bo->size_B >= mem_size);
+-      util_vma_heap_init(&pool->heap, pool->bo->gpu, pool->bo->size_B);
+-   } else {
+-      util_vma_heap_init(&pool->heap, 0, 0);
++      pool->base_gpu = pool->bo->gpu;
++      pool->base_cpu = (char *)pool->bo->cpu;
++      pool->size_B = pool->bo->size_B;
++      util_vma_heap_init(&pool->heap, pool->base_gpu, pool->size_B);
+    }
+ 
++   /* Madeira 0038/0039: a big pool is worth one line (vkd3d-proton sizes its
++    * pools from the game's descriptor heaps). */
++   static int kk_big_pools_said;
++   if (mesa_size >= (16ull << 20) &&
++       p_atomic_inc_return(&kk_big_pools_said) <= 24)
++      fprintf(stderr,
++              "[kk-mem] descriptor pool of %llu MiB %s (Mesa's sizing: %llu "
++              "MiB): %u sets; %s\n",
++              (unsigned long long)(pool->size_B >> 20),
++              host_only ? "in CPU memory, filled as used (host-only)"
++                        : "of GPU memory",
++              (unsigned long long)(mesa_size >> 20), pCreateInfo->maxSets,
++              sizes_said);
++
++   if (!mem_size)
++      util_vma_heap_init(&pool->heap, 0, 0);
++
+    *pDescriptorPool = kk_descriptor_pool_to_handle(pool);
+    return result;
+ }
+@@ -565,12 +625,12 @@ kk_descriptor_pool_alloc(struct kk_descriptor_pool *pool, uint64_t size,
+    if (addr == 0)
+       return VK_ERROR_FRAGMENTED_POOL;
+ 
+-   assert(addr >= pool->bo->gpu);
+-   assert(addr + size <= pool->bo->gpu + pool->bo->size_B);
+-   uint64_t offset = addr - pool->bo->gpu;
++   assert(addr >= pool->base_gpu);
++   assert(addr + size <= pool->base_gpu + pool->size_B);
++   uint64_t offset = addr - pool->base_gpu;
+ 
+    *addr_out = addr;
+-   *map_out = pool->bo->cpu + offset;
++   *map_out = pool->base_cpu + offset;
+ 
+    return VK_SUCCESS;
+ }
+@@ -580,8 +640,8 @@ kk_descriptor_pool_free(struct kk_descriptor_pool *pool, uint64_t addr,
+                         uint64_t size)
+ {
+    assert(size > 0);
+-   assert(addr >= pool->bo->gpu);
+-   assert(addr + size <= pool->bo->gpu + pool->bo->size_B);
++   assert(addr >= pool->base_gpu);
++   assert(addr + size <= pool->base_gpu + pool->size_B);
+    util_vma_heap_free(&pool->heap, addr, size);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.h b/src/kosmickrisp/vulkan/kk_descriptor_set.h
+index 97ea137..d1f34f3 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.h
+@@ -29,6 +29,16 @@ struct kk_descriptor_pool {
+ 
+    struct kk_bo *bo;
+    struct util_vma_heap heap;
++
++   /* Madeira 0039: where the pool's memory is. A pool made with
++    * VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT (vkd3d-proton's
++    * non-shader-visible D3D12 heaps) is never read by the GPU, so it lives in
++    * plain anonymous memory (host_mem) that iOS fills in page by page, can
++    * compress, and does not count as GPU memory; any other pool is bo. */
++   void *host_mem;
++   uint64_t base_gpu;
++   char *base_cpu;
++   uint64_t size_B;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_descriptor_pool, base, VkDescriptorPool,
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index 3c0f8b8..70ef58d 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -9,7 +9,13 @@
+ 
+ #include "kk_private.h"
+ 
+-/* TODO_KOSMICKRISP Reduce size to 32 bytes by moving border to a heap. */
++/* Madeira (kosmickrisp-ios-0039): 32 bytes, not 64. vkd3d-proton gives every
++ * D3D12 shader-visible heap of N descriptors a pool of N mutable descriptors,
++ * sized by the largest type, and PRAGMATA keeps four heaps of 1,000,000: the
++ * 64-byte form cost 488 MiB of GPU memory at the main menu. The custom
++ * border colour that filled the second half is only read when
++ * VK_EXT_custom_border_color is on, which KosmicKrisp hides behind
++ * MESA_KK_EXPERIMENTAL=custom_border; 0039 stops offering it. */
+ struct kk_sampled_image_descriptor {
+    uint64_t image_gpu_resource_id;
+    uint16_t sampler_index;
+@@ -27,11 +33,10 @@ struct kk_sampled_image_descriptor {
+    uint16_t image_min_lod_uint16;
+ 
+    uint16_t pad_to_64_bits;
+-   uint32_t border[4];
+-   uint64_t pad_to_power_2[3];
++   uint64_t pad_to_power_2;
+ };
+ 
+-static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
++static_assert(sizeof(struct kk_sampled_image_descriptor) == 32,
+               "kk_sampled_image_descriptor has no holes");
+ 
+ struct kk_storage_image_descriptor {
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 5cf324e..7566910 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -619,16 +619,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+    }
+ 
+    if (tex->op == nir_texop_custom_border_color_agx) {
+-      unsigned offs = offsetof(struct kk_sampled_image_descriptor, border);
+-
+-      nir_def *border = load_resource_deref_desc(
+-         b, 4, 32, nir_src_as_deref(nir_src_for_ssa(sampler)),
+-         plane_offset_B + offs, ctx);
+-
+-      nir_alu_type T = nir_alu_type_get_base_type(tex->dest_type);
+-      border = nir_convert_to_bit_size(b, border, T, tex->def.bit_size);
+-
+-      nir_def_replace(&tex->def, border);
++      /* Madeira 0039: the 32-byte descriptor keeps no border colour and
++       * VK_EXT_custom_border_color is not offered, so this is never emitted. */
++      nir_def_replace(&tex->def, nir_imm_zero(b, tex->def.num_components,
++                                              tex->def.bit_size));
+       return true;
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 838dad3..ea946b3 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -178,10 +178,12 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_attachment_feedback_loop_layout = true,
+       .EXT_attachment_feedback_loop_dynamic_state = true,
+       .EXT_blend_operation_advanced = true,
+-      .EXT_border_color_swizzle = KK_EXPERIMENTAL(CUSTOM_BORDER),
++      /* Madeira 0039: no room left for a border colour in the 32-byte
++       * sampled-image descriptor. */
++      .EXT_border_color_swizzle = false,
+       .EXT_calibrated_timestamps = true,
+       .EXT_conditional_rendering = true,
+-      .EXT_custom_border_color = KK_EXPERIMENTAL(CUSTOM_BORDER),
++      .EXT_custom_border_color = false, /* Madeira 0039 */
+       .EXT_custom_resolve = true,
+       .EXT_debug_marker = true,
+       .EXT_depth_clip_control = true,
+@@ -988,6 +990,10 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+                        sizeof(pdev->settings.wa21_widen_form));
+    _mesa_blake3_update(&blake3_ctx, &pdev->settings.vertex_compute_workaround_6,
+                        sizeof(pdev->settings.vertex_compute_workaround_6));
++   /* Madeira 0039: shaders read descriptors at a 32-byte stride now, so
++    * pipelines cached by an earlier build must not be reused. */
++   static const char kk_desc_abi[] = "madeira-sampled-image-desc-32";
++   _mesa_blake3_update(&blake3_ctx, kk_desc_abi, sizeof(kk_desc_abi));
+ 
+    unsigned char blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&blake3_ctx, blake3);
+diff --git a/src/kosmickrisp/vulkan/kk_private.h b/src/kosmickrisp/vulkan/kk_private.h
+index b58bd21..4c7a812 100644
+--- a/src/kosmickrisp/vulkan/kk_private.h
++++ b/src/kosmickrisp/vulkan/kk_private.h
+@@ -24,7 +24,7 @@
+ #define KK_MIN_TEXEL_BUFFER_ALIGNMENT    16
+ #define KK_MIN_UBO_ALIGNMENT             64
+ #define KK_MAX_VIEWPORTS                 16
+-#define KK_MAX_DESCRIPTOR_SIZE           64
++#define KK_MAX_DESCRIPTOR_SIZE           32 /* Madeira 0039: was 64 */
+ #define KK_MAX_PUSH_DESCRIPTORS          32
+ #define KK_MAX_DESCRIPTOR_SET_SIZE       (1u << 30)
+ #define KK_MAX_INLINE_UNIFORM_BLOCK_SIZE (1u << 16)
