@@ -1,0 +1,73 @@
+vkd3d-proton 2.14.1: smaller occlusion query pools on KosmicKrisp (copy of 0004)
+
+Madeira, 2026-12-01. LGPL-2.1-or-later like vkd3d-proton.
+
+The same change as ../0004-kosmickrisp-small-occlusion-pool.patch, for v2.14.1,
+where the query pool failure line reads "vr %u" and the main copy no longer
+applies. build.sh uses this file instead of 0004 when VKD3D_REF is v2.14.1.
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index b3433c4..8dbed03 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3449,6 +3449,42 @@ void d3d12_device_return_descriptor_heap_gpu_va(struct d3d12_device *device, uin
+     pthread_mutex_unlock(&device->mutex);
+ }
+ 
++/* madeira [kk-occlusion-pool] (env MADEIRA_KK_OCCLUSION_POOL = 0 turns it off;
++ * any other number from 64 to 4096 is used as the pool size).
++ *
++ * Every occlusion query pool is created with room for 4096 queries, and a
++ * command allocator keeps its current pool even when it used a handful of
++ * them.  KosmicKrisp backs all pools of a device from one fixed table of
++ * visibility slots that it reserves when a pool is created, so a few 4096-query
++ * pools use the table up and the next vkCreateQueryPool fails.  On that
++ * driver only, pools are created with 256 queries: an allocator that fills one
++ * asks for another, as it already does at 4096.  Other drivers are unchanged. */
++static uint32_t d3d12_device_occlusion_pool_size(struct d3d12_device *device)
++{
++    static bool logged;
++    uint32_t count = 4096;
++    char env[16];
++
++    if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP)
++    {
++        count = 256;
++        if (vkd3d_get_env_var("MADEIRA_KK_OCCLUSION_POOL", env, sizeof(env)))
++        {
++            unsigned long value = strtoul(env, NULL, 10);
++            if (!value)
++                count = 4096;
++            else if (value >= 64 && value <= 4096)
++                count = value;
++        }
++        if (!logged)
++        {
++            logged = true;
++            ERR("[kk-occlusion-pool] KosmicKrisp: occlusion query pools hold %u queries (MADEIRA_KK_OCCLUSION_POOL = 0 for 4096).\n", count);
++        }
++    }
++    return count;
++}
++
+ static HRESULT d3d12_device_create_query_pool(struct d3d12_device *device, uint32_t type_index, struct vkd3d_query_pool *pool)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+@@ -3468,7 +3504,7 @@ static HRESULT d3d12_device_create_query_pool(struct d3d12_device *device, uint3
+             /* Expect a large number of occlusion queries
+              * to be used within a single command list */
+             pool_info.queryType = VK_QUERY_TYPE_OCCLUSION;
+-            pool_info.queryCount = 4096;
++            pool_info.queryCount = d3d12_device_occlusion_pool_size(device);
+             break;
+ 
+         case VKD3D_QUERY_TYPE_INDEX_PIPELINE_STATISTICS:
+@@ -3520,7 +3556,7 @@ static HRESULT d3d12_device_create_query_pool(struct d3d12_device *device, uint3
+ 
+     if ((vr = VK_CALL(vkCreateQueryPool(device->vk_device, &pool_info, NULL, &pool->vk_query_pool))) < 0)
+     {
+-        ERR("Failed to create query pool, vr %u.\n", vr);
++        ERR("Failed to create query pool, vr %u (type index %u, %u queries).\n", vr, type_index, pool_info.queryCount);
+         return hresult_from_vk_result(vr);
+     }
+ 

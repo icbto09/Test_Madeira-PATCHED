@@ -28,3 +28,10 @@ comments were reworded to leave out application names.
 | 0017-madeira-fake-tiled-tier.patch | Madeira, 2026-11-30 | Without sparse binding every reserved resource is a fully backed committed one (UpdateTileMappings/CopyTileMappings ignored), instead of crashing on the missing sparse queue. Off unless set: MADEIRA_VKD3D_FAKE_TILED = N (1-3, other non-zero = 2) reports TiledResourcesTier N when the driver reports none; PRAGMATA needs it (with tier 0 its render thread reads an engine remap table that only reserved buffers fill). Applies on both the pin and 2.14.1 |
 | 0018-madeira-memory-totals.patch | Madeira, 2026-12-01 | Log only: running totals of the game's live GPU memory by kind (committed buffers/textures, fully backed reserved resources, heaps, placed) and D3D12 heap type, "[vkd3d-mem]" whenever they move by 128 MiB (at most every 2 s), plus a "[vkd3d-big]" line per resource or heap of 16 MiB or more (first 400); MADEIRA_VKD3D_RES_LOG = 0 turns it off. Written on the v3.1 pin |
 | 0019-madeira-sparse-buffers-only.patch | Madeira, 2026-12-01 | With sparse buffers but no sparse images (KosmicKrisp 0041), keep sparse buffers instead of turning both off: D3D12 reserved buffers take memory only where tiles are mapped; reserved textures stay fully backed (0017). Written on the v3.1 pin |
+
+### Copies for another vkd3d-proton version
+`patches/<ref>/NNNN-*.patch` replaces patch NNNN when `VKD3D_REF` is exactly `<ref>` (build.sh says
+"using the <ref> copy"). For `v2.14.1` (graphics-versions workflow, patches `try`): 0004 has a copy
+(only the query-pool failure line differs); 0002, 0005 and 0006 are skipped because 2.14.1 has no
+layered-API query, never refuses a placed buffer's offset, and has no padded-BDA workaround to
+adjust; 0016 (log only) is skipped. 0001, 0003, 0007-0015 and 0017-0019 apply as they are.

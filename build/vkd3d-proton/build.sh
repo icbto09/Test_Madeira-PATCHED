@@ -23,7 +23,8 @@
 #                and skipped is written to $VKD3D_WORK/patches.txt
 #
 # Host tools: meson, ninja, glslangValidator (helper shaders) and the toolchain's widl.
-# Patches: build/vkd3d-proton/patches/*.patch, applied in order (see PATCHES.md there).
+# Patches: build/vkd3d-proton/patches/*.patch, applied in order (see PATCHES.md there);
+# patches/<VKD3D_REF>/NNNN-*.patch replaces patch NNNN for that ref.
 #
 # The TEB: vkd3d-proton is built with the toolchain's own winnt.h, so NtCurrentTeb() and
 # the compiler's implicit-TLS accesses read x18, as in every ARM64EC DLL Madeira ships;
@@ -85,8 +86,19 @@ mkdir -p "$VKD3D_WORK"
 rsync -a --delete --exclude .git "$VKD3D_SRC/" "$SRC/"
 PATCH_MODE="${VKD3D_PATCHES:-all}"
 : > "$VKD3D_WORK/patches.txt"
+# A patch with a copy for this ref in patches/<VKD3D_REF>/ (same number) uses that
+# copy instead, e.g. patches/v2.14.1/0004-*.patch when VKD3D_REF=v2.14.1.
+REF_PATCH_DIR=""
+[ -n "${VKD3D_REF:-}" ] && [ -d "$BUILD_DIR/patches/$VKD3D_REF" ] && REF_PATCH_DIR="$BUILD_DIR/patches/$VKD3D_REF"
 for p in "$BUILD_DIR"/patches/[0-9]*.patch; do
     [ -f "$p" ] || continue
+    if [ -n "$REF_PATCH_DIR" ]; then
+        ref_copy=$(ls "$REF_PATCH_DIR/$(basename "$p" | cut -d- -f1)"-*.patch 2>/dev/null | head -1)
+        if [ -n "$ref_copy" ]; then
+            echo "using the $VKD3D_REF copy: $(basename "$ref_copy")" | tee -a "$VKD3D_WORK/patches.txt"
+            p="$ref_copy"
+        fi
+    fi
     [ "$PATCH_MODE" = none ] && { echo "not applied (VKD3D_PATCHES=none): $(basename "$p")" | tee -a "$VKD3D_WORK/patches.txt"; continue; }
     if [ "$PATCH_MODE" = try ] && ! patch -s -p1 --dry-run -d "$SRC" < "$p" > /dev/null 2>&1; then
         echo "skipped, does not apply to ${VKD3D_REF:-the pin}: $(basename "$p")" | tee -a "$VKD3D_WORK/patches.txt"
