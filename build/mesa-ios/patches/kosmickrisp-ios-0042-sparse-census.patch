@@ -1,0 +1,194 @@
+KosmicKrisp: [kk-mem] census of placement sparse buffers
+
+Madeira, 2026-12-01. MIT, like Mesa.
+
+With 0041 PRAGMATA reached its main menu: vkd3d-proton's live GPU memory fell from
+3.9 to 2.9 GB, since reserved buffers are no longer fully backed. But as the menu
+came up, the kernel's graphics footprint outside KosmicKrisp's heaps rose from 0.23
+to 1.6 GB while the heaps and MTLDevice.currentAllocatedSize did not grow, and the
+game peaked at 8.17 GB again. Say what the sparse buffers are: how many, their
+address space, what Metal says they hold (MTLBuffer.allocatedSize), and the bytes
+vkQueueBindSparse mapped and unmapped in them since start:
+"[kk-mem] sparse buffers N: address space X MiB, Metal says they hold X MiB; bound
+since start: mapped X MiB, unmapped X MiB". The census also ticks after binds, so
+the lines keep coming while nothing new is allocated. Log only; same switch as 0036.
+
+diff --git a/src/kosmickrisp/bridge/mtl_buffer.h b/src/kosmickrisp/bridge/mtl_buffer.h
+index df21f05..c35b0e7 100644
+--- a/src/kosmickrisp/bridge/mtl_buffer.h
++++ b/src/kosmickrisp/bridge/mtl_buffer.h
+@@ -37,6 +37,7 @@ struct mtl_sparse_buffer_op {
+    uint64_t heap_tile;    /* first tile in the heap (map only) */
+ };
+ 
++uint64_t mtl_buffer_get_allocated_size(mtl_buffer *buffer); /* Madeira 0042 */
+ bool mtl_device_supports_placement_sparse_buffers(
+    mtl_device *device, enum mtl_resource_options options);
+ mtl_buffer *mtl_new_placement_sparse_buffer(mtl_device *device, uint64_t size_B,
+diff --git a/src/kosmickrisp/bridge/mtl_buffer.m b/src/kosmickrisp/bridge/mtl_buffer.m
+index 8047a13..cc698c8 100644
+--- a/src/kosmickrisp/bridge/mtl_buffer.m
++++ b/src/kosmickrisp/bridge/mtl_buffer.m
+@@ -158,3 +158,12 @@ mtl_command_queue_update_buffer_mappings(mtl_command_queue *queue,
+       free(mops);
+    }
+ }
++
++/* Madeira (kosmickrisp-ios-0042): what Metal says a buffer holds. */
++uint64_t
++mtl_buffer_get_allocated_size(mtl_buffer *buffer)
++{
++   @autoreleasepool {
++      return (uint64_t)[(id<MTLBuffer>)buffer allocatedSize];
++   }
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_buffer.c b/src/kosmickrisp/bridge/stubs/mtl_buffer.c
+index 17721bb..edf26bd 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_buffer.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_buffer.c
+@@ -53,3 +53,9 @@ mtl_command_queue_update_buffer_mappings(mtl_command_queue *queue,
+                                          uint32_t count)
+ {
+ }
++
++uint64_t
++mtl_buffer_get_allocated_size(mtl_buffer *buffer)
++{
++   return 0u;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 60668ea..ad3ce80 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -111,8 +111,31 @@ static struct {
+    int64_t last_ns;
+    int32_t changed;
+    int on; /* -1 unknown */
++   /* Madeira 0042 */
++   int64_t sparse_virtual, sparse_allocated, sparse_mapped, sparse_unmapped;
++   int32_t sparse_buffers;
+ } kk_mc = { .on = -1 };
+ 
++static bool kk_mem_census_on(void);
++
++void
++kk_mem_census_sparse(int count_delta, int64_t virtual_delta,
++                     int64_t allocated_delta, int64_t mapped, int64_t unmapped)
++{
++   if (!kk_mem_census_on())
++      return;
++   if (count_delta)
++      p_atomic_add(&kk_mc.sparse_buffers, count_delta);
++   if (virtual_delta)
++      p_atomic_add(&kk_mc.sparse_virtual, virtual_delta);
++   if (allocated_delta)
++      p_atomic_add(&kk_mc.sparse_allocated, allocated_delta);
++   if (mapped)
++      p_atomic_add(&kk_mc.sparse_mapped, mapped);
++   if (unmapped)
++      p_atomic_add(&kk_mc.sparse_unmapped, unmapped);
++}
++
+ static bool
+ kk_mem_census_on(void)
+ {
+@@ -172,6 +195,19 @@ kk_mem_census_tick(struct kk_device *dev)
+            (long long)(p_atomic_read(&kk_mc.shader_msl_peak) >> 20),
+            (unsigned long long)(mtl >> 20), avail_MB);
+ 
++   if (p_atomic_read(&kk_mc.sparse_buffers) || p_atomic_read(&kk_mc.sparse_mapped))
++      fprintf(stderr,
++              "[kk-mem] sparse buffers %d: address space %lld MiB, Metal says they hold "
++              "%lld MiB; bound since start: mapped %lld MiB, unmapped %lld MiB "
++              "(so at most %lld MiB of heap tiles mapped now)\n",
++              (int)p_atomic_read(&kk_mc.sparse_buffers),
++              (long long)(p_atomic_read(&kk_mc.sparse_virtual) >> 20),
++              (long long)(p_atomic_read(&kk_mc.sparse_allocated) >> 20),
++              (long long)(p_atomic_read(&kk_mc.sparse_mapped) >> 20),
++              (long long)(p_atomic_read(&kk_mc.sparse_unmapped) >> 20),
++              (long long)((p_atomic_read(&kk_mc.sparse_mapped) -
++                           p_atomic_read(&kk_mc.sparse_unmapped)) >> 20));
++
+ #if DETECT_OS_APPLE && defined(TASK_VM_INFO_REV4_COUNT)
+    /* Madeira (kosmickrisp-ios-0040): iOS kills Madeira on phys_footprint, and
+     * Madeira's memory map puts more under tag 100 than these heaps hold. Ask
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index 9d61dd5..241da73 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -64,5 +64,11 @@ enum kk_census_kind {
+ };
+ void kk_bo_census_kind(struct kk_bo *bo, enum kk_census_kind kind);
+ void kk_mem_census_tick(struct kk_device *dev);
++/* Madeira 0042: placement sparse buffers (0041): how many, their address
++ * space, what Metal says they hold, and the bytes vkQueueBindSparse mapped and
++ * unmapped in them since start. */
++void kk_mem_census_sparse(int count_delta, int64_t virtual_delta,
++                          int64_t allocated_delta, int64_t mapped,
++                          int64_t unmapped);
+ 
+ #endif /* KK_BO_H */
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 51d6a61..d719758 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "kk_buffer.h"
++#include "kk_bo.h"
+ 
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+@@ -62,6 +63,12 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+       buffer->vk.device_address =
+          mtl_buffer_get_gpu_address(buffer->metal.handle);
+       kk_device_add_buffer_to_residency_set(dev, buffer->metal.handle);
++      buffer->sparse_size_B = size_B;
++      buffer->sparse_allocated_B =
++         mtl_buffer_get_allocated_size(buffer->metal.handle);
++      kk_mem_census_sparse(1, (int64_t)size_B,
++                           (int64_t)buffer->sparse_allocated_B, 0, 0);
++      kk_mem_census_tick(dev);
+    }
+ 
+    *pBuffer = kk_buffer_to_handle(buffer);
+@@ -79,8 +86,11 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
+    if (!buffer)
+       return;
+ 
+-   if (buffer->sparse && buffer->metal.handle)
++   if (buffer->sparse && buffer->metal.handle) {
+       kk_device_remove_buffer_from_residency_set(dev, buffer->metal.handle);
++      kk_mem_census_sparse(-1, -(int64_t)buffer->sparse_size_B,
++                           -(int64_t)buffer->sparse_allocated_B, 0, 0);
++   }
+    if (buffer->metal.handle)
+       mtl_release(buffer->metal.handle);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.h b/src/kosmickrisp/vulkan/kk_buffer.h
+index 544e98f..c248ef6 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_buffer.h
+@@ -28,6 +28,7 @@ struct kk_buffer {
+    /* Madeira 0041: a placement sparse buffer, made at creation; memory comes
+     * from vkQueueBindSparse (kk_queue.c). */
+    bool sparse;
++   uint64_t sparse_size_B, sparse_allocated_B; /* Madeira 0042 census */
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer, vk.base, VkBuffer,
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 75c64cb..7230769 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -271,6 +271,9 @@ kk_queue_bind_sparse_buffers(struct kk_queue *queue,
+       }
+    }
+ 
++   kk_mem_census_sparse(0, 0, 0, (int64_t)mapped, (int64_t)unmapped);
++   kk_mem_census_tick(kk_queue_device(queue));
++
+    uint32_t k = p_atomic_inc_return(&said_batches);
+    if (k <= 16 || (k % 500) == 0)
+       fprintf(stderr,

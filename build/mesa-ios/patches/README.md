@@ -98,4 +98,6 @@ licence (MIT).
   sparseResidencyBuffer on Metal 4 placement sparse buffers (64 KiB tiles, vkQueueBindSparse ->
   updateBufferMappings), so vkd3d-proton's reserved buffers are no longer fully backed (needs vkd3d-proton
   0019). `MADEIRA_KK_SPARSE_BUFFERS=0` turns it off.
+- `kosmickrisp-ios-0042-sparse-census.patch` (fork, PRAGMATA): "[kk-mem] sparse buffers": count, address
+  space, Metal's allocatedSize and bytes mapped/unmapped since start. Log only.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
