@@ -107,4 +107,7 @@ licence (MIT).
 - `kosmickrisp-ios-0044-sparse-dummy-tile.patch` (fork, PRAGMATA): `MADEIRA_KK_SPARSE_DUMMY_TILE=1` points every
   unmapped tile of a sparse buffer at one shared 64 KiB tile (tests whether touching unmapped tiles is
   what costs PRAGMATA 1.4 GB of graphics memory). Off by default.
+- `kosmickrisp-ios-0045-sparse-heaps-only-big.patch` (fork, PRAGMATA): only heaps of
+  `MADEIRA_KK_SPARSE_HEAP_MIN_MB` (default 8) or more are made able to back sparse tiles; PRAGMATA's
+  hundreds of small menu heaps each seemed to cost about 4 MiB more with it.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
