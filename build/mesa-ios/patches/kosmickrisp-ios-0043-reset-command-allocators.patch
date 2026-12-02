@@ -1,0 +1,274 @@
+KosmicKrisp: reset Metal 4 command allocators when their work is done
+
+Madeira, 2026-12-01. MIT, like Mesa.
+
+An MTL4CommandAllocator keeps the memory of every command buffer encoded with it
+until it is reset. KosmicKrisp never reset one (mtl_command_allocator_reset was
+never called): it gave the allocator back to its pool at the end of recording,
+before the GPU had run the work, and the next command buffer began on it as it
+was. Everything ever recorded stayed, charged to the app as graphics memory but
+not counted in MTLDevice.currentAllocatedSize. PRAGMATA (0040/0042 census): as
+its main menu came up and the game started submitting frames, graphics memory
+outside KosmicKrisp's heaps rose from 0.2 to 1.7 GB with no new heaps, buffers
+or sparse mappings, and the game peaked at 7.8 to 8.2 GB of its 8 GB limit.
+
+A command buffer now keeps its allocator until Vulkan says its work is done (the
+next vkBeginCommandBuffer, a reset of it or its pool, or freeing it, none of
+which an app may do while it is pending) and resets it then; freed command
+buffers give it back to the pool reset. MADEIRA_KK_RESET_ALLOCATORS=0 puts back
+the old behaviour. "[kk-mem] command allocators N; resets R gave back X MiB,
+largest X MiB at reset" shows what the resets free.
+
+diff --git a/src/kosmickrisp/bridge/mtl_command_buffer.h b/src/kosmickrisp/bridge/mtl_command_buffer.h
+index 47aca76..8c824eb 100644
+--- a/src/kosmickrisp/bridge/mtl_command_buffer.h
++++ b/src/kosmickrisp/bridge/mtl_command_buffer.h
+@@ -12,6 +12,8 @@
+ #include <stdint.h>
+ 
+ void mtl_command_allocator_reset(mtl_command_allocator *allocator);
++/* Madeira 0043: MTL4CommandAllocator.allocatedSize. */
++uint64_t mtl_command_allocator_get_allocated_size(mtl_command_allocator *allocator);
+ 
+ void mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
+                               mtl_command_allocator *allocator);
+diff --git a/src/kosmickrisp/bridge/mtl_command_buffer.m b/src/kosmickrisp/bridge/mtl_command_buffer.m
+index 91d1e26..07ec23f 100644
+--- a/src/kosmickrisp/bridge/mtl_command_buffer.m
++++ b/src/kosmickrisp/bridge/mtl_command_buffer.m
+@@ -20,6 +20,16 @@ mtl_command_allocator_reset(mtl_command_allocator *allocator)
+    }
+ }
+ 
++/* Madeira (kosmickrisp-ios-0043): what an allocator holds. */
++uint64_t
++mtl_command_allocator_get_allocated_size(mtl_command_allocator *allocator)
++{
++   @autoreleasepool {
++      id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)allocator;
++      return (uint64_t)[alloc allocatedSize];
++   }
++}
++
+ void
+ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
+                          mtl_command_allocator *allocator)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c b/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
+index d954f6c..c083861 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
+@@ -11,6 +11,12 @@ mtl_command_allocator_reset(mtl_command_allocator *allocator)
+ {
+ }
+ 
++uint64_t
++mtl_command_allocator_get_allocated_size(mtl_command_allocator *allocator)
++{
++   return 0u;
++}
++
+ void
+ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
+                          mtl_command_allocator *allocator)
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index ad3ce80..3786527 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -114,9 +114,27 @@ static struct {
+    /* Madeira 0042 */
+    int64_t sparse_virtual, sparse_allocated, sparse_mapped, sparse_unmapped;
+    int32_t sparse_buffers;
++   /* Madeira 0043 */
++   int64_t alloc_reset_bytes, alloc_largest;
++   int32_t allocators, alloc_resets;
+ } kk_mc = { .on = -1 };
+ 
+ static bool kk_mem_census_on(void);
++static void kk_mc_max(int64_t *slot, int64_t v);
++
++void
++kk_mem_census_allocator(int count_delta, int64_t reset_bytes)
++{
++   if (!kk_mem_census_on())
++      return;
++   if (count_delta)
++      p_atomic_add(&kk_mc.allocators, count_delta);
++   if (reset_bytes > 0) {
++      p_atomic_add(&kk_mc.alloc_reset_bytes, reset_bytes);
++      p_atomic_inc(&kk_mc.alloc_resets);
++      kk_mc_max(&kk_mc.alloc_largest, reset_bytes);
++   }
++}
+ 
+ void
+ kk_mem_census_sparse(int count_delta, int64_t virtual_delta,
+@@ -195,6 +213,14 @@ kk_mem_census_tick(struct kk_device *dev)
+            (long long)(p_atomic_read(&kk_mc.shader_msl_peak) >> 20),
+            (unsigned long long)(mtl >> 20), avail_MB);
+ 
++   if (p_atomic_read(&kk_mc.allocators))
++      fprintf(stderr,
++              "[kk-mem] command allocators %d; resets %d gave back %lld MiB, "
++              "largest %lld MiB at reset\n",
++              (int)p_atomic_read(&kk_mc.allocators),
++              (int)p_atomic_read(&kk_mc.alloc_resets),
++              (long long)(p_atomic_read(&kk_mc.alloc_reset_bytes) >> 20),
++              (long long)(p_atomic_read(&kk_mc.alloc_largest) >> 20));
+    if (p_atomic_read(&kk_mc.sparse_buffers) || p_atomic_read(&kk_mc.sparse_mapped))
+       fprintf(stderr,
+               "[kk-mem] sparse buffers %d: address space %lld MiB, Metal says they hold "
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index 241da73..7941843 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -67,6 +67,9 @@ void kk_mem_census_tick(struct kk_device *dev);
+ /* Madeira 0042: placement sparse buffers (0041): how many, their address
+  * space, what Metal says they hold, and the bytes vkQueueBindSparse mapped and
+  * unmapped in them since start. */
++/* Madeira 0043: MTL4 command allocators: one made (count_delta), or one reset
++ * that held bytes (reset_bytes). */
++void kk_mem_census_allocator(int count_delta, int64_t reset_bytes);
+ void kk_mem_census_sparse(int count_delta, int64_t virtual_delta,
+                           int64_t allocated_delta, int64_t mapped,
+                           int64_t unmapped);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 3ea9a96..6604ad0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -68,10 +68,30 @@ end_recording(struct kk_cmd_buffer *cmd)
+ 
+    cs_end(cmd);
+    mtl_end_command_buffer(cmd->metal.cmd_buf);
++   /* Madeira 0043: the work encoded in the allocator has not run yet; keep it
++    * with this command buffer until Vulkan says the work is done (see
++    * kk_cmd_pool_reset_allocators). */
++   if (kk_cmd_pool_reset_allocators())
++      return;
+    kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
+    cmd->metal.allocator = NULL;
+ }
+ 
++/* Madeira 0043: the command buffer's work is done (it is being reset, begun
++ * again or freed, none of which Vulkan allows while it is pending): reset its
++ * allocator. With give_back it also goes back to the pool. */
++static void
++kk_cmd_buffer_reset_allocator(struct kk_cmd_buffer *cmd, bool give_back)
++{
++   if (!kk_cmd_pool_reset_allocators() || cmd->metal.allocator == NULL)
++      return;
++   kk_cmd_pool_reset_allocator(cmd->metal.allocator);
++   if (give_back) {
++      kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
++      cmd->metal.allocator = NULL;
++   }
++}
++
+ static void
+ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ {
+@@ -84,6 +104,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
++   kk_cmd_buffer_reset_allocator(cmd, true); /* Madeira 0043 */
+    if (cmd->metal.cmd_buf)
+       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
+    cmd->metal.cmd_buf = NULL;
+@@ -166,6 +187,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ 
+    /* Ensure closed command buffer so we can start it again */
+    end_recording(cmd);
++   kk_cmd_buffer_reset_allocator(cmd, false); /* Madeira 0043 */
+    kk_cmd_release_resources(dev, cmd);
+ 
+    cmd->uploader.bo = NULL;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 884cc4b..d5e03f2 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -6,6 +6,10 @@
+  */
+ 
+ #include "kk_cmd_pool.h"
++#include "kk_bo.h"
++
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+@@ -95,7 +99,10 @@ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+                                mtl_command_allocator *);
+ 
+    struct kk_device *dev = kk_cmd_pool_device(pool);
+-   return mtl_new_command_allocator(dev->mtl_handle);
++   mtl_command_allocator *allocator = mtl_new_command_allocator(dev->mtl_handle);
++   if (allocator)
++      kk_mem_census_allocator(1, 0); /* Madeira 0043 */
++   return allocator;
+ }
+ 
+ void
+@@ -105,6 +112,38 @@ kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+    util_dynarray_append(&pool->metal.free_allocators, allocator);
+ }
+ 
++/* Madeira (kosmickrisp-ios-0043): an MTL4CommandAllocator keeps the memory of
++ * every command buffer encoded with it until it is reset, and KosmicKrisp
++ * never reset one: it gave the allocator back to the pool at the end of
++ * recording (before the GPU had run the work) and handed it to the next
++ * command buffer as it was. So everything ever recorded stayed in memory the
++ * kernel charges to the app as graphics memory but Metal does not count in
++ * currentAllocatedSize (PRAGMATA: about 1.5 GB at its main menu). Now a
++ * command buffer keeps its allocator until Vulkan says its work is done (the
++ * next vkBeginCommandBuffer, a reset of the buffer or its pool, or freeing it;
++ * the app may do none of these while the buffer is pending) and resets it then.
++ * MADEIRA_KK_RESET_ALLOCATORS=0 puts back the old behaviour. */
++bool
++kk_cmd_pool_reset_allocators(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("MADEIRA_KK_RESET_ALLOCATORS");
++      on = !(e && e[0] == '0');
++      fprintf(stderr, "[kk-mem] command allocators are %s\n",
++              on ? "reset when their command buffer's work is done"
++                 : "never reset (MADEIRA_KK_RESET_ALLOCATORS=0)");
++   }
++   return on;
++}
++
++void
++kk_cmd_pool_reset_allocator(mtl_command_allocator *allocator)
++{
++   kk_mem_census_allocator(0, (int64_t)mtl_command_allocator_get_allocated_size(allocator));
++   mtl_command_allocator_reset(allocator);
++}
++
+ mtl_command_buffer *
+ kk_cmd_pool_get_cmd_buf(struct kk_cmd_pool *pool)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index 479e70e..196f398 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -10,6 +10,8 @@
+ 
+ #include "kk_private.h"
+ 
++#include <stdbool.h>
++
+ #include "vk_command_pool.h"
+ 
+ #include "util/u_dynarray.h"
+@@ -53,6 +55,10 @@ VkResult kk_cmd_pool_alloc_bo(struct kk_cmd_pool *pool,
+ void kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos);
+ 
+ mtl_command_allocator *kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool);
++/* Madeira 0043 */
++bool kk_cmd_pool_reset_allocators(void);
++void kk_cmd_pool_reset_allocator(mtl_command_allocator *allocator);
++
+ void kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+                                   mtl_command_allocator *allocator);
+ mtl_command_buffer *kk_cmd_pool_get_cmd_buf(struct kk_cmd_pool *pool);

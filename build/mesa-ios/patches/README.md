@@ -100,4 +100,7 @@ licence (MIT).
   0019). `MADEIRA_KK_SPARSE_BUFFERS=0` turns it off.
 - `kosmickrisp-ios-0042-sparse-census.patch` (fork, PRAGMATA): "[kk-mem] sparse buffers": count, address
   space, Metal's allocatedSize and bytes mapped/unmapped since start. Log only.
+- `kosmickrisp-ios-0043-reset-command-allocators.patch` (fork, PRAGMATA): MTL4 command allocators were
+  never reset, so every command buffer ever recorded stayed in memory; a command buffer now keeps its
+  allocator until its work is done and resets it then. `MADEIRA_KK_RESET_ALLOCATORS=0` turns it off.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
