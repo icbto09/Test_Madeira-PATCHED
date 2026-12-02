@@ -1,0 +1,57 @@
+vkd3d-proton: use sparse buffers when the driver has no sparse images
+
+Madeira, 2026-12-01. LGPL-2.1-or-later like vkd3d-proton.
+
+KosmicKrisp 0041 offers sparseBinding and sparseResidencyBuffer (Metal 4 placement
+sparse buffers) but no sparse images. vkd3d-proton turned sparse buffers off unless
+sparse 2D images came with them, so every D3D12 reserved buffer stayed a fully backed
+committed one (0017): over 1 GB in PRAGMATA at its main menu, on top of the heaps
+that hold their tiles. Keep sparse buffers in that case, and make only reserved
+textures fully backed. The tiled tier the game sees is still 0017's
+MADEIRA_VKD3D_FAKE_TILED.
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 81820d7..2d4e77a 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -2473,7 +2473,16 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
+ 
+     features = &physical_device_info->features2.features;
+ 
+-    if (!features->sparseResidencyBuffer || !features->sparseResidencyImage2D)
++    /* Madeira 0019: KosmicKrisp backs sparse buffers with Metal 4 placement
++     * sparse buffers but has no sparse images. Keep sparse buffers then
++     * (D3D12 reserved buffers take memory only where tiles are mapped);
++     * reserved textures stay fully backed (resource.c). */
++    if (features->sparseBinding && features->sparseResidencyBuffer && !features->sparseResidencyImage2D)
++    {
++        INFO("Madeira: sparse buffers without sparse images; reserved textures are fully backed.\n");
++        physical_device_info->properties2.properties.sparseProperties.residencyNonResidentStrict = VK_FALSE;
++    }
++    else if (!features->sparseResidencyBuffer || !features->sparseResidencyImage2D)
+     {
+         features->sparseResidencyBuffer = VK_FALSE;
+         features->sparseResidencyImage2D = VK_FALSE;
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 8f5843d..98d9c18 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -4940,11 +4940,16 @@ static HRESULT d3d12_resource_create_reserved_vkd3d(struct d3d12_device *device,
+      * reserved resource is made fully backed, the way this file already does for
+      * formats the driver cannot make sparse; UpdateTileMappings and
+      * CopyTileMappings ignore such resources. */
+-    if (!device->device_info.features2.features.sparseBinding)
++    /* Madeira 0019: with sparse buffers only (KosmicKrisp), a reserved
++     * texture is fully backed too. */
++    if (!device->device_info.features2.features.sparseBinding ||
++            !device->device_info.features2.features.sparseResidencyBuffer ||
++            (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
++             !device->device_info.features2.features.sparseResidencyImage2D))
+     {
+         static unsigned int said;
+         if (said++ < 8)
+-            INFO("Reserved %s %"PRIu64" x %u: no sparse binding, fully backed committed resource instead.\n",
++            INFO("Reserved %s %"PRIu64" x %u: no sparse binding for it, fully backed committed resource instead.\n",
+                     desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? "buffer" : "texture",
+                     (uint64_t)desc->Width, desc->Height);
+         return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
