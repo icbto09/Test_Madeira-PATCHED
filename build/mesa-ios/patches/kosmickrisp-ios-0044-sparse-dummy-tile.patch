@@ -1,0 +1,230 @@
+KosmicKrisp: optional shared dummy tile for unmapped sparse tiles; 0043 off by default
+
+Madeira, 2026-12-02. MIT, like Mesa.
+
+With 0043's allocator resets on, PRAGMATA's GPU timed out (MTL4CommandQueueError 1,
+then VK_ERROR_DEVICE_LOST) a minute into its main menu, and the graphics memory
+outside KosmicKrisp's heaps stayed at 1.6 GB, so command allocators were not what
+held it. (The queue re-records SIMULTANEOUS_USE command buffers into its own pool
+and reuses them, which a reset at Begin does not account for.) 0043 is now off
+unless MADEIRA_KK_RESET_ALLOCATORS=1.
+
+Comparing runs: without sparse buffers that memory stayed at about 0.24 GB through
+the start of rendering; with them it rose to 1.6 GB as rendering started, while
+Metal said the sparse buffers held nothing and about 100 MB of tiles were mapped
+in 2 GB of address space. The guess is that the GPU touching unmapped tiles makes
+the system back them. MADEIRA_KK_SPARSE_DUMMY_TILE=1 tests that: a new sparse
+buffer has every tile pointed at one shared, zeroed 64 KiB tile, and an unmap
+points the range back at it, so no tile is ever unmapped. Reads of such tiles see
+whatever was last written to that tile rather than zeros (D3D12 tier 1
+semantics). Off by default; "[kk-sparse] unmapped tiles ..." says which.
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index d719758..caaba57 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -68,6 +68,7 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+          mtl_buffer_get_allocated_size(buffer->metal.handle);
+       kk_mem_census_sparse(1, (int64_t)size_B,
+                            (int64_t)buffer->sparse_allocated_B, 0, 0);
++      kk_sparse_buffer_created(dev, buffer->metal.handle, size_B); /* Madeira 0044 */
+       kk_mem_census_tick(dev);
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index d5e03f2..4ea161e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -128,11 +128,15 @@ kk_cmd_pool_reset_allocators(void)
+ {
+    static int on = -1;
+    if (on < 0) {
++      /* Madeira 0044: off unless asked. With it on, PRAGMATA's GPU timed out
++       * (MTL4CommandQueueError 1) a minute into its menu, and the memory it was
++       * meant to free turned out to be something else. */
+       const char *e = getenv("MADEIRA_KK_RESET_ALLOCATORS");
+-      on = !(e && e[0] == '0');
++      on = e && e[0] == '1';
+       fprintf(stderr, "[kk-mem] command allocators are %s\n",
+-              on ? "reset when their command buffer's work is done"
+-                 : "never reset (MADEIRA_KK_RESET_ALLOCATORS=0)");
++              on ? "reset when their command buffer's work is done "
++                   "(MADEIRA_KK_RESET_ALLOCATORS=1)"
++                 : "never reset (as upstream; MADEIRA_KK_RESET_ALLOCATORS=1 resets them)");
+    }
+    return on;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index d963b3d..58a72f2 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -410,6 +410,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    /* Geometry heap */
+    if (dev->heap)
+       kk_destroy_bo(dev, dev->heap);
++   if (dev->sparse_dummy_tile) /* Madeira 0044 */
++      kk_destroy_bo(dev, dev->sparse_dummy_tile);
+ 
+    /* Madeira 0037: after everything that may hold shaders (meta, lib). */
+    if (dev->vk.mem_cache) {
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index e3795ba..34eda4c 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -100,6 +100,10 @@ struct kk_device {
+ 
+    struct vk_meta_device meta;
+ 
++   /* Madeira 0044: the one 64 KiB tile every unmapped tile of a sparse buffer
++    * points at, made on first use (kk_queue.c). */
++   struct kk_bo *sparse_dummy_tile;
++
+    /* Geomtry heap */
+    struct kk_bo *heap;
+    util_once_flag heap_init_once;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 7230769..3c18930 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -24,6 +24,9 @@
+ #include "util/u_atomic.h"
+ #include "util/macros.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ struct kk_commit_data {
+    struct kk_queue *queue;
+    struct kk_cmd_buffer *cmd;
+@@ -186,6 +189,91 @@ unlock:
+    return result;
+ }
+ 
++/* Madeira (kosmickrisp-ios-0044): with sparse buffers on, PRAGMATA's graphics
++ * memory outside KosmicKrisp's heaps rose from 0.2 to 1.6 GB as soon as the game
++ * started rendering, though Metal said the sparse buffers held nothing and only
++ * ~100 MB of tiles were mapped; without sparse buffers it stayed at 0.2 GB. The
++ * guess: the GPU touching unmapped tiles (2 GB of address space) makes the
++ * system back them, compressible memory charged as graphics. With
++ * MADEIRA_KK_SPARSE_DUMMY_TILE=1 no tile is ever unmapped: a new sparse buffer
++ * has every tile pointed at one shared 64 KiB tile, and unmapping points the
++ * range back at it. Reads of such tiles then see whatever was last written to
++ * that tile instead of zeros (D3D12 tier 1 semantics). Off by default. */
++bool
++kk_sparse_dummy_tile_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("MADEIRA_KK_SPARSE_DUMMY_TILE");
++      on = e && e[0] == '1';
++      fprintf(stderr, "[kk-sparse] unmapped tiles %s\n",
++              on ? "point at one shared dummy tile (MADEIRA_KK_SPARSE_DUMMY_TILE=1)"
++                 : "are left unmapped");
++   }
++   return on;
++}
++
++static struct kk_bo *
++kk_sparse_dummy_tile(struct kk_device *dev)
++{
++   struct kk_bo *bo = p_atomic_read(&dev->sparse_dummy_tile);
++   if (bo != NULL)
++      return bo;
++   if (kk_alloc_bo(dev, &dev->vk.base, MTL_PLACEMENT_SPARSE_TILE_B, 0u, &bo) !=
++       VK_SUCCESS)
++      return NULL;
++   if (!bo->sparse_ok) {
++      kk_destroy_bo(dev, bo);
++      return NULL;
++   }
++   memset(bo->cpu, 0, MTL_PLACEMENT_SPARSE_TILE_B);
++   struct kk_bo *old = p_atomic_cmpxchg(&dev->sparse_dummy_tile, NULL, bo);
++   if (old != NULL) {
++      kk_destroy_bo(dev, bo);
++      return old;
++   }
++   return bo;
++}
++
++/* Points tiles [first, first + count) of buffer at the dummy tile, one
++ * operation per tile, in batches. False if there is no dummy tile. */
++static bool
++kk_sparse_point_at_dummy(struct kk_device *dev, mtl_command_queue *mtl_queue,
++                         mtl_buffer *buffer, uint64_t first, uint64_t count)
++{
++   struct kk_bo *dummy = kk_sparse_dummy_tile(dev);
++   if (dummy == NULL)
++      return false;
++
++   struct mtl_sparse_buffer_op ops[256];
++   uint32_t n = 0;
++   for (uint64_t t = 0; t < count; t++) {
++      ops[n++] = (struct mtl_sparse_buffer_op){
++         .map = true, .buffer_tile = first + t, .tile_count = 1, .heap_tile = 0,
++      };
++      if (n == ARRAY_SIZE(ops) || t + 1 == count) {
++         mtl_command_queue_update_buffer_mappings(mtl_queue, buffer,
++                                                  dummy->mtl_handle, ops, n);
++         n = 0;
++      }
++   }
++   return true;
++}
++
++/* Called when a sparse buffer is made (kk_buffer.c). */
++void
++kk_sparse_buffer_created(struct kk_device *dev, mtl_buffer *buffer,
++                         uint64_t size_B)
++{
++   if (!kk_sparse_dummy_tile_enabled() || !dev->has_queue)
++      return;
++   static uint32_t said;
++   if (!kk_sparse_point_at_dummy(dev, dev->queue.mtl_handle, buffer, 0,
++                                 size_B / MTL_PLACEMENT_SPARSE_TILE_B) &&
++       p_atomic_inc_return(&said) <= 4)
++      fprintf(stderr, "[kk-sparse] no dummy tile; new buffer left unmapped\n");
++}
++
+ /* Madeira (kosmickrisp-ios-0041): vkQueueBindSparse for placement sparse
+  * buffers. Each VkSparseMemoryBind becomes one update of the buffer's tile
+  * mappings on the Metal 4 queue, in order after this submit's waits and before
+@@ -243,6 +331,25 @@ kk_queue_bind_sparse_buffers(struct kk_queue *queue,
+             }
+          }
+ 
++         /* Madeira 0044: with the dummy tile, an unmap points the range at it. */
++         if (bind != NULL && bind->size != 0 && !map &&
++             kk_sparse_dummy_tile_enabled()) {
++            if (n > 0) {
++               mtl_command_queue_update_buffer_mappings(
++                  queue->mtl_handle, buffer->metal.handle,
++                  run_map ? run_bo->mtl_handle : NULL, ops, n);
++               n = 0;
++            }
++            if (kk_sparse_point_at_dummy(
++                   kk_queue_device(queue), queue->mtl_handle,
++                   buffer->metal.handle,
++                   bind->resourceOffset / MTL_PLACEMENT_SPARSE_TILE_B,
++                   DIV_ROUND_UP(bind->size, MTL_PLACEMENT_SPARSE_TILE_B))) {
++               unmapped += bind->size;
++               continue;
++            }
++         }
++
+          /* Flush the run when the heap or the kind of operation changes. */
+          if (n > 0 && (bind == NULL || bo != run_bo || map != run_map ||
+                        n == ARRAY_SIZE(ops))) {
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index ddc9a3c..f904c6c 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -45,4 +45,9 @@ VkResult kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+ 
+ void kk_queue_finish(struct kk_device *dev, struct kk_queue *queue);
+ 
++/* Madeira 0044 */
++bool kk_sparse_dummy_tile_enabled(void);
++void kk_sparse_buffer_created(struct kk_device *dev, mtl_buffer *buffer,
++                              uint64_t size_B);
++
+ #endif

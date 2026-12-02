@@ -102,5 +102,9 @@ licence (MIT).
   space, Metal's allocatedSize and bytes mapped/unmapped since start. Log only.
 - `kosmickrisp-ios-0043-reset-command-allocators.patch` (fork, PRAGMATA): MTL4 command allocators were
   never reset, so every command buffer ever recorded stayed in memory; a command buffer now keeps its
-  allocator until its work is done and resets it then. `MADEIRA_KK_RESET_ALLOCATORS=0` turns it off.
+  allocator until its work is done and resets it then. Off by default since 0044
+  (`MADEIRA_KK_RESET_ALLOCATORS=1` turns it on): with it PRAGMATA's GPU timed out.
+- `kosmickrisp-ios-0044-sparse-dummy-tile.patch` (fork, PRAGMATA): `MADEIRA_KK_SPARSE_DUMMY_TILE=1` points every
+  unmapped tile of a sparse buffer at one shared 64 KiB tile (tests whether touching unmapped tiles is
+  what costs PRAGMATA 1.4 GB of graphics memory). Off by default.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
