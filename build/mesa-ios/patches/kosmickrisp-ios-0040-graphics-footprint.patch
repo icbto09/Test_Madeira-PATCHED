@@ -1,0 +1,58 @@
+KosmicKrisp: [kk-mem] graphics footprint from the kernel
+
+Madeira, 2026-12-01. MIT, like Mesa.
+
+iOS kills Madeira on phys_footprint, and Madeira's memory map has shown 0.3 to 1.3
+GB more under tag 100 (IOAccelerator) than KosmicKrisp's heaps hold. Next to
+0036's census, ask the kernel (task_info TASK_VM_INFO) how much of the footprint
+is charged as graphics memory, and say how much of that is outside KosmicKrisp's
+heaps: "[kk-mem] footprint X MiB: graphics X MiB (+X compressed), of which outside
+KosmicKrisp's heaps X MiB; everything else X MiB (internal, compressed)". Same
+switch as 0036 (MADEIRA_KK_MEM_LOG=0). Log only.
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index c45513e..680000b 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -20,6 +20,8 @@
+ #if DETECT_OS_APPLE
+ #include <mach/mach_init.h>
+ #include <TargetConditionals.h>
++#include <mach/task.h>
++#include <mach/task_info.h>
+ #if TARGET_OS_IPHONE
+ /* Madeira (kosmickrisp-ios-0006): the iOS SDK refuses <mach/mach_vm.h> ("mach_vm.h unsupported").
+  * On 64-bit iOS the vm_* calls of <mach/vm_map.h> take the same arguments with 64-bit types,
+@@ -169,6 +171,32 @@ kk_mem_census_tick(struct kk_device *dev)
+            (long long)(p_atomic_read(&kk_mc.shader_msl) >> 20),
+            (long long)(p_atomic_read(&kk_mc.shader_msl_peak) >> 20),
+            (unsigned long long)(mtl >> 20), avail_MB);
++
++#if DETECT_OS_APPLE && defined(TASK_VM_INFO_REV4_COUNT)
++   /* Madeira (kosmickrisp-ios-0040): iOS kills Madeira on phys_footprint, and
++    * Madeira's memory map puts more under tag 100 than these heaps hold. Ask
++    * the kernel how much of the footprint is charged as graphics (Metal) memory,
++    * so what Metal holds outside KosmicKrisp's heaps (pipeline code, drawables,
++    * Metal's own objects) shows as one number. */
++   task_vm_info_data_t vmi;
++   mach_msg_type_number_t vmi_count = TASK_VM_INFO_COUNT;
++   memset(&vmi, 0, sizeof(vmi));
++   if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &vmi_count) == KERN_SUCCESS &&
++       vmi_count >= TASK_VM_INFO_REV4_COUNT) {
++      const int64_t gfx = vmi.ledger_tag_graphics_footprint;
++      const int64_t gfx_c = vmi.ledger_tag_graphics_footprint_compressed;
++      const int64_t heaps = p_atomic_read(&kk_mc.bo_bytes);
++      fprintf(stderr,
++              "[kk-mem] footprint %llu MiB: graphics %lld MiB (+%lld compressed), of which "
++              "outside KosmicKrisp's heaps %lld MiB; everything else %lld MiB "
++              "(internal %llu, compressed %llu)\n",
++              (unsigned long long)(vmi.phys_footprint >> 20), (long long)(gfx >> 20),
++              (long long)(gfx_c >> 20), (long long)((gfx + gfx_c - heaps) / (1 << 20)),
++              (long long)(((int64_t)vmi.phys_footprint - gfx - gfx_c) / (1 << 20)),
++              (unsigned long long)(vmi.internal >> 20),
++              (unsigned long long)(vmi.compressed >> 20));
++   }
++#endif
+ }
+ 
+ void

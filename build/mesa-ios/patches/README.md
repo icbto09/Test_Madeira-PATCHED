@@ -92,4 +92,6 @@ licence (MIT).
   descriptors (VK_EXT_custom_border_color no longer offered; pipeline cache key changes), pool
   sizes of 4096+ descriptors charged at their own stride, and host-only pools in CPU memory.
   `MADEIRA_KK_TIGHT_POOLS=0` turns off the last two.
+- `kosmickrisp-ios-0040-graphics-footprint.patch` (fork, PRAGMATA): "[kk-mem] footprint": how much of
+  phys_footprint the kernel charges as graphics memory, and how much of that is outside KosmicKrisp's heaps.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.

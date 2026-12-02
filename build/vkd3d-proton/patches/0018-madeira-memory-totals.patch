@@ -1,0 +1,328 @@
+vkd3d-proton: running totals of the game's GPU memory ([vkd3d-mem], [vkd3d-big])
+
+Madeira, 2026-12-01. LGPL-2.1-or-later like vkd3d-proton.
+
+PRAGMATA's GPU memory keeps climbing through its last load until iOS kills it at
+8 GB (KosmicKrisp: "app memory" 3.6 -> 4.1 GB in its last 10 seconds), and 0014's
+lines stop after the first 800 resources. Keep running totals of what the game has
+alive, by kind (committed buffers and textures, reserved resources that 0017 backs
+in full, heaps, placed resources shown but not added since their heap holds them)
+and by D3D12 heap type, with frees taken away. "[vkd3d-mem] live ..." is said
+whenever the total moves by 128 MiB (at most every 2 s), and every resource or heap
+of 16 MiB or more gets a "[vkd3d-big]" line (first 400). Texture sizes come from
+vkGetImageMemoryRequirements. MADEIRA_VKD3D_RES_LOG=0 turns these off with 0014.
+Log only.
+
+diff --git a/libs/vkd3d/heap.c b/libs/vkd3d/heap.c
+index 76442b6..0e6073e 100644
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -86,6 +86,7 @@ static void d3d12_heap_destroy(struct d3d12_heap *heap)
+     pthread_mutex_destroy(&heap->placement_lock);
+ #endif
+ 
++    madeira_mem_heap(heap, false);
+     vkd3d_free_memory(heap->device, &heap->device->memory_allocator, &heap->allocation);
+     vkd3d_private_store_destroy(&heap->private_store);
+     vkd3d_free(heap);
+@@ -437,6 +438,8 @@ HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *de
+     LONG n;
+ 
+     hr = d3d12_heap_create_vkd3d(device, desc, host_address, heap);
++    if (SUCCEEDED(hr) && heap && *heap)
++        madeira_mem_heap(*heap, true);
+     if (on < 0)
+         on = !(vkd3d_get_env_var("MADEIRA_VKD3D_RES_LOG", env, sizeof(env)) && env[0] == '0');
+     if (on && (n = InterlockedIncrement(&count)) <= 200)
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index e3a95b2..8f5843d 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -4028,6 +4028,7 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
+     if (resource->flags & VKD3D_RESOURCE_RESERVED)
+         d3d12_resource_wait_for_sparse_init(resource);
+ 
++    madeira_mem_resource_destroyed(resource);
+     d3d_destruction_notifier_free(&resource->destruction_notifier);
+ 
+     vkd3d_view_map_destroy(&resource->view_map, resource->device);
+@@ -11588,6 +11589,195 @@ static bool madeira_res_log_on(void)
+     return on > 0;
+ }
+ 
++/* Madeira 0018: PRAGMATA's GPU memory keeps climbing in its last load until iOS
++ * kills it at 8 GB, and 0014's lines stop after 800 resources. Keep running
++ * totals of what the game asks for, by kind and D3D12 heap type, take away what
++ * it frees, and say them whenever they move by 128 MiB (at most every 2 s):
++ * "[vkd3d-mem] live: committed buffers ..., committed textures ..., reserved
++ * (fully backed) ..., heaps ..., placed in heaps ...". Each resource or heap of
++ * 16 MiB or more gets a "[vkd3d-big]" line (first 400). MADEIRA_VKD3D_RES_LOG=0
++ * turns these off with 0014's lines. Log only. */
++enum madeira_mem_kind
++{
++    MADEIRA_MEM_NONE,
++    MADEIRA_MEM_COMMITTED_BUFFER,
++    MADEIRA_MEM_COMMITTED_TEXTURE,
++    MADEIRA_MEM_RESERVED_BUFFER,
++    MADEIRA_MEM_RESERVED_TEXTURE,
++    MADEIRA_MEM_PLACED,
++    MADEIRA_MEM_HEAP,
++    MADEIRA_MEM_KINDS,
++};
++
++static const char * const madeira_mem_kind_name[MADEIRA_MEM_KINDS] =
++{
++    "-", "committed buffer", "committed texture", "reserved buffer (fully backed)",
++    "reserved texture (fully backed)", "placed", "heap",
++};
++
++#define MADEIRA_MEM_HEAP_TYPES 6 /* 0 unknown, DEFAULT, UPLOAD, READBACK, CUSTOM, GPU_UPLOAD */
++
++static struct
++{
++    int64_t bytes[MADEIRA_MEM_KINDS][MADEIRA_MEM_HEAP_TYPES];
++    int64_t count[MADEIRA_MEM_KINDS];
++    int64_t said_total;
++    int64_t said_ns;
++    int64_t peak;
++    LONG big_said;
++} madeira_mem;
++
++static bool madeira_res_log_on(void);
++
++static uint32_t madeira_mem_heap_index(D3D12_HEAP_TYPE type)
++{
++    return (uint32_t)type < MADEIRA_MEM_HEAP_TYPES ? (uint32_t)type : 0u;
++}
++
++static int64_t madeira_mem_sum(unsigned int kind)
++{
++    int64_t sum = 0;
++    unsigned int t;
++
++    for (t = 0; t < MADEIRA_MEM_HEAP_TYPES; t++)
++        sum += __atomic_load_n(&madeira_mem.bytes[kind][t], __ATOMIC_RELAXED);
++    return sum;
++}
++
++static void madeira_mem_say(bool force)
++{
++    int64_t total, said, now_ns, last_ns, diff;
++    char types[160];
++    unsigned int t;
++    size_t used;
++
++    /* What the game owns: heaps plus committed and reserved resources. Placed
++     * resources live inside heaps and are shown, not added. */
++    total = madeira_mem_sum(MADEIRA_MEM_HEAP) + madeira_mem_sum(MADEIRA_MEM_COMMITTED_BUFFER) +
++            madeira_mem_sum(MADEIRA_MEM_COMMITTED_TEXTURE) + madeira_mem_sum(MADEIRA_MEM_RESERVED_BUFFER) +
++            madeira_mem_sum(MADEIRA_MEM_RESERVED_TEXTURE);
++    if (total > __atomic_load_n(&madeira_mem.peak, __ATOMIC_RELAXED))
++        __atomic_store_n(&madeira_mem.peak, total, __ATOMIC_RELAXED);
++
++    said = __atomic_load_n(&madeira_mem.said_total, __ATOMIC_RELAXED);
++    diff = total > said ? total - said : said - total;
++    if (!force && diff < (128ll << 20))
++        return;
++    now_ns = (int64_t)vkd3d_get_current_time_ns();
++    last_ns = __atomic_load_n(&madeira_mem.said_ns, __ATOMIC_RELAXED);
++    if (!force && last_ns && now_ns - last_ns < 2000000000ll)
++        return;
++    if (!__atomic_compare_exchange_n(&madeira_mem.said_ns, &last_ns, now_ns, false,
++            __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        return;
++    __atomic_store_n(&madeira_mem.said_total, total, __ATOMIC_RELAXED);
++
++    types[0] = '\0';
++    for (t = 1; t < MADEIRA_MEM_HEAP_TYPES; t++)
++    {
++        static const char * const names[MADEIRA_MEM_HEAP_TYPES] =
++                {"?", "default", "upload", "readback", "custom", "gpu-upload"};
++        int64_t b = 0;
++        unsigned int k;
++
++        for (k = MADEIRA_MEM_COMMITTED_BUFFER; k <= MADEIRA_MEM_RESERVED_TEXTURE; k++)
++            b += __atomic_load_n(&madeira_mem.bytes[k][t], __ATOMIC_RELAXED);
++        b += __atomic_load_n(&madeira_mem.bytes[MADEIRA_MEM_HEAP][t], __ATOMIC_RELAXED);
++        if (!b)
++            continue;
++        used = strlen(types);
++        snprintf(types + used, sizeof(types) - used, "%s%s %"PRId64, used ? ", " : "", names[t], b >> 20);
++    }
++
++    INFO("[vkd3d-mem] live %"PRId64" MiB (peak %"PRId64"): committed buffers %"PRId64" (%"PRId64"), "
++            "committed textures %"PRId64" (%"PRId64"), reserved fully backed buffers %"PRId64" (%"PRId64") "
++            "textures %"PRId64" (%"PRId64"), heaps %"PRId64" (%"PRId64"), placed in heaps %"PRId64" (%"PRId64") "
++            "| by D3D12 heap type: %s\n",
++            total >> 20, __atomic_load_n(&madeira_mem.peak, __ATOMIC_RELAXED) >> 20,
++            madeira_mem_sum(MADEIRA_MEM_COMMITTED_BUFFER) >> 20, madeira_mem.count[MADEIRA_MEM_COMMITTED_BUFFER],
++            madeira_mem_sum(MADEIRA_MEM_COMMITTED_TEXTURE) >> 20, madeira_mem.count[MADEIRA_MEM_COMMITTED_TEXTURE],
++            madeira_mem_sum(MADEIRA_MEM_RESERVED_BUFFER) >> 20, madeira_mem.count[MADEIRA_MEM_RESERVED_BUFFER],
++            madeira_mem_sum(MADEIRA_MEM_RESERVED_TEXTURE) >> 20, madeira_mem.count[MADEIRA_MEM_RESERVED_TEXTURE],
++            madeira_mem_sum(MADEIRA_MEM_HEAP) >> 20, madeira_mem.count[MADEIRA_MEM_HEAP],
++            madeira_mem_sum(MADEIRA_MEM_PLACED) >> 20, madeira_mem.count[MADEIRA_MEM_PLACED],
++            types[0] ? types : "-");
++}
++
++static void madeira_mem_add(unsigned int kind, uint32_t heap_type, int64_t bytes, int64_t count)
++{
++    __atomic_add_fetch(&madeira_mem.bytes[kind][heap_type], bytes, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&madeira_mem.count[kind], count, __ATOMIC_RELAXED);
++}
++
++static void madeira_mem_big(const char *what, const D3D12_RESOURCE_DESC1 *desc, uint32_t heap_type, uint64_t bytes)
++{
++    if (bytes < (16ull << 20) || InterlockedIncrement(&madeira_mem.big_said) > 400)
++        return;
++    if (desc)
++        INFO("[vkd3d-big] %s %"PRIu64" MiB: dim %u %"PRIu64" x %u x %u mips %u fmt %u flags %#x heap type %u\n",
++                what, bytes >> 20, (unsigned int)desc->Dimension, (uint64_t)desc->Width, desc->Height,
++                (unsigned int)desc->DepthOrArraySize, (unsigned int)desc->MipLevels, (unsigned int)desc->Format,
++                (unsigned int)desc->Flags, heap_type);
++    else
++        INFO("[vkd3d-big] %s %"PRIu64" MiB heap type %u\n", what, bytes >> 20, heap_type);
++}
++
++static uint64_t madeira_mem_resource_size(struct d3d12_resource *resource)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &resource->device->vk_procs;
++    VkMemoryRequirements req;
++
++    if (d3d12_resource_is_buffer(resource))
++        return resource->desc.Width;
++    if (!resource->res.vk_image)
++        return 0;
++    memset(&req, 0, sizeof(req));
++    VK_CALL(vkGetImageMemoryRequirements(resource->device->vk_device, resource->res.vk_image, &req));
++    return req.size;
++}
++
++static void madeira_mem_resource_created(struct d3d12_resource *resource, unsigned int kind, D3D12_HEAP_TYPE heap_type)
++{
++    if (!resource || !madeira_res_log_on())
++        return;
++    resource->madeira_kind = kind;
++    resource->madeira_heap_type = madeira_mem_heap_index(heap_type);
++    resource->madeira_bytes = madeira_mem_resource_size(resource);
++    madeira_mem_add(kind, resource->madeira_heap_type, (int64_t)resource->madeira_bytes, 1);
++    madeira_mem_big(madeira_mem_kind_name[kind], &resource->desc, resource->madeira_heap_type, resource->madeira_bytes);
++    madeira_mem_say(false);
++}
++
++void madeira_mem_resource_destroyed(struct d3d12_resource *resource)
++{
++    if (!resource->madeira_kind || resource->madeira_kind >= MADEIRA_MEM_KINDS)
++        return;
++    madeira_mem_add(resource->madeira_kind, resource->madeira_heap_type, -(int64_t)resource->madeira_bytes, -1);
++    resource->madeira_kind = MADEIRA_MEM_NONE;
++    madeira_mem_say(false);
++}
++
++void madeira_mem_heap(struct d3d12_heap *heap, bool created)
++{
++    if (created)
++    {
++        if (!madeira_res_log_on())
++            return;
++        heap->madeira_heap_type = madeira_mem_heap_index(heap->desc.Properties.Type);
++        heap->madeira_bytes = heap->desc.SizeInBytes;
++        madeira_mem_add(MADEIRA_MEM_HEAP, heap->madeira_heap_type, (int64_t)heap->madeira_bytes, 1);
++        madeira_mem_big("heap", NULL, heap->madeira_heap_type, heap->madeira_bytes);
++    }
++    else
++    {
++        if (!heap->madeira_bytes)
++            return;
++        madeira_mem_add(MADEIRA_MEM_HEAP, heap->madeira_heap_type, -(int64_t)heap->madeira_bytes, -1);
++        heap->madeira_bytes = 0;
++    }
++    madeira_mem_say(false);
++}
++
+ static void madeira_res_log(const char *kind, const D3D12_RESOURCE_DESC1 *desc, const char *where,
+         D3D12_RESOURCE_STATES initial_state, HRESULT hr, const struct d3d12_resource *object)
+ {
+@@ -11623,6 +11813,10 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+             heap_properties ? (unsigned int)heap_properties->CPUPageProperty : 0u,
+             heap_properties ? (unsigned int)heap_properties->MemoryPoolPreference : 0u, (unsigned int)heap_flags);
+     madeira_res_log("committed", desc, where, initial_state, hr, SUCCEEDED(hr) && resource ? *resource : NULL);
++    if (SUCCEEDED(hr) && resource && *resource)
++        madeira_mem_resource_created(*resource, desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
++                ? MADEIRA_MEM_COMMITTED_BUFFER : MADEIRA_MEM_COMMITTED_TEXTURE,
++                heap_properties ? heap_properties->Type : (D3D12_HEAP_TYPE)0);
+     return hr;
+ }
+ 
+@@ -11639,6 +11833,16 @@ HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RE
+             optimized_clear_value, num_castable_formats, castable_formats, resource);
+     snprintf(where, sizeof(where), "in heap %p at +%#"PRIx64, (void *)heap, heap_offset);
+     madeira_res_log("placed", desc, where, initial_state, hr, SUCCEEDED(hr) && resource ? *resource : NULL);
++    if (SUCCEEDED(hr) && resource && *resource && madeira_res_log_on())
++    {
++        struct d3d12_resource *r = *resource;
++
++        /* Shown, not added: the heap already holds these bytes. */
++        r->madeira_kind = MADEIRA_MEM_PLACED;
++        r->madeira_heap_type = madeira_mem_heap_index(heap ? heap->desc.Properties.Type : (D3D12_HEAP_TYPE)0);
++        r->madeira_bytes = madeira_mem_resource_size(r);
++        madeira_mem_add(MADEIRA_MEM_PLACED, r->madeira_heap_type, (int64_t)r->madeira_bytes, 1);
++    }
+     return hr;
+ }
+ 
+@@ -11653,5 +11857,22 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
+     hr = d3d12_resource_create_reserved_vkd3d(device, desc, initial_state,
+             optimized_clear_value, num_castable_formats, castable_formats, resource);
+     madeira_res_log("reserved", desc, "-", initial_state, hr, SUCCEEDED(hr) && resource ? *resource : NULL);
++    if (SUCCEEDED(hr) && resource && *resource && madeira_res_log_on())
++    {
++        struct d3d12_resource *r = *resource;
++        unsigned int kind = desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
++                ? MADEIRA_MEM_RESERVED_BUFFER : MADEIRA_MEM_RESERVED_TEXTURE;
++
++        /* 0017's fallback made it through d3d12_resource_create_committed,
++         * which counted it as committed: move it. A real sparse resource
++         * (sparse binding present) holds no memory of its own. */
++        if (r->madeira_kind == MADEIRA_MEM_COMMITTED_BUFFER || r->madeira_kind == MADEIRA_MEM_COMMITTED_TEXTURE)
++        {
++            madeira_mem_add(r->madeira_kind, r->madeira_heap_type, -(int64_t)r->madeira_bytes, -1);
++            r->madeira_kind = kind;
++            madeira_mem_add(kind, r->madeira_heap_type, (int64_t)r->madeira_bytes, 1);
++            madeira_mem_big(madeira_mem_kind_name[kind], desc, r->madeira_heap_type, r->madeira_bytes);
++        }
++    }
+     return hr;
+ }
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index e211e8e..3dcab49 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1059,6 +1059,10 @@ struct d3d12_heap
+     struct d3d12_device *device;
+     struct vkd3d_private_store private_store;
+     struct d3d_destruction_notifier destruction_notifier;
++
++    /* Madeira 0018: bytes [vkd3d-mem] counted for this heap. */
++    uint64_t madeira_bytes;
++    uint32_t madeira_heap_type;
+ };
+ 
+ bool madeira_qi_refused(const char *env_name, const char *what, REFIID riid,
+@@ -1220,8 +1224,17 @@ struct d3d12_resource
+ 
+     struct vkd3d_private_store private_store;
+     struct d3d_destruction_notifier destruction_notifier;
++
++    /* Madeira 0018: what [vkd3d-mem] counted this resource as and its size. */
++    uint32_t madeira_kind;
++    uint32_t madeira_heap_type;
++    uint64_t madeira_bytes;
+ };
+ 
++/* Madeira 0018: running totals of what the game asks vkd3d-proton for. */
++void madeira_mem_heap(struct d3d12_heap *heap, bool created);
++void madeira_mem_resource_destroyed(struct d3d12_resource *resource);
++
+ static inline bool d3d12_resource_is_buffer(const struct d3d12_resource *resource)
+ {
+     return resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
