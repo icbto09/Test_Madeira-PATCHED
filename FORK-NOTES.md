@@ -163,3 +163,16 @@ FEX patches.
 - The IPA's own DXVK and vkd3d-proton (runtime component `vulkan-pe`) are unchanged: with
   `DXVK_REF`/`VKD3D_REF` unset the scripts build the pins with every patch, as before.
 - Test: `tests/host/check-vulkan-versions.py`.
+
+## Built-in JIT inside LiveContainer
+- `app/Madeira/JITBuiltInHost.swift`: the built-in StikJIT helper (pairing file in Madeira, no
+  trip to StikDebug) is no longer refused when Madeira runs inside LiveContainer
+  (`LC_HOME_PATH`). LiveContainer's per-app "Helper Process Support" (its nightly, from
+  2026-11-15; not in release 3.8.0) starts a guest app's own extensions in LiveContainer's
+  LiveProcess, so `MadeiraJITHelper.appex` runs there and attaches to Madeira's PID in
+  LiveContainer's main process. Untested on a device.
+- Setup: LiveContainer nightly with LiveProcess; hold Madeira → Settings → Helper Process
+  Support on, Launch with JIT off; in Madeira, Settings → JIT → Built-in and import the pairing
+  file; LocalDevVPN on. If the helper does not start inside LiveContainer, the error names these
+  steps; the log has `[jit-helper] inside LiveContainer: ...`.
+- Test: `tests/host/check-jit-method.py`.

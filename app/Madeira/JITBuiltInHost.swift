@@ -51,14 +51,26 @@ enum MadeiraBuiltInJIT {
         guard #available(iOS 26.0, *) else {
             return "Built-in JIT requires iOS 26 or later."
         }
-        if getenv("LC_HOME_PATH") != nil {
-            return "Built-in JIT is unavailable inside LiveContainer. Choose StikDebug instead."
-        }
+        // Fork: no longer refused inside LiveContainer. LiveContainer's "Helper Process
+        // Support" (per app; in its nightly since 2026-11-15) starts a guest app's own
+        // extensions in LiveContainer's LiveProcess, so the helper below runs there and
+        // attaches to Madeira, which keeps running in LiveContainer's main process.
         return nil
 #endif
     }
 
     static var isAvailable: Bool { unavailableReason == nil }
+
+    /// Madeira is running as a guest app inside LiveContainer.
+    static var insideLiveContainer: Bool { getenv("LC_HOME_PATH") != nil }
+
+    /// Added to helper-start failures inside LiveContainer, where the likely cause is
+    /// that the app's Helper Process Support is off or LiveContainer is too old for it.
+    static var liveContainerHint: String {
+        insideLiveContainer
+            ? " Inside LiveContainer: use a LiveContainer build with Helper Process Support (nightly from 2026-11-15 on) that includes LiveProcess, turn on Helper Process Support for Madeira (hold the app → Settings), and turn off Launch with JIT there. Or choose StikDebug in Settings → JIT."
+            : ""
+    }
 
     /// The helper's bundle ID in this installation, read from its own Info.plist; nil when
     /// a sideloader left it out.
@@ -83,6 +95,9 @@ enum MadeiraBuiltInJIT {
             fail(2, "Madeira's JIT helper is missing from this installation. Choose StikDebug in Settings → JIT, or reinstall Madeira and keep its app extensions if your sideloader asks.")
             return
         }
+        if insideLiveContainer {
+            LogStore.shared.log("[jit-helper] inside LiveContainer: starting \(identifier) through LiveContainer's helper process support")
+        }
         if NSClassFromString("NSExtension") == nil {
             dlopen("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation", RTLD_NOW)
         }
@@ -94,7 +109,7 @@ enum MadeiraBuiltInJIT {
         let found: AnyObject
         do { found = try factory.extension(withIdentifier: identifier) }
         catch {
-            fail(2, "Madeira's JIT helper (\(identifier)) could not be found: \(error.localizedDescription) Choose StikDebug in Settings → JIT. If your sideloader removed the helper, reinstall Madeira and keep its app extensions.")
+            fail(2, "Madeira's JIT helper (\(identifier)) could not be found: \(error.localizedDescription) Choose StikDebug in Settings → JIT. If your sideloader removed the helper, reinstall Madeira and keep its app extensions." + liveContainerHint)
             return
         }
         guard let data = try? JSONEncoder().encode(request) else {
@@ -151,7 +166,7 @@ private final class HelperRequest {
             DispatchQueue.main.async { MainActor.assumeIsolated {
                 guard let self else { return }
                 guard let uuid else {
-                    self.end(.failure(Self.error(7, "Madeira's JIT helper did not start. Choose StikDebug in Settings → JIT, or reinstall Madeira and keep its app extensions if your sideloader asks.")))
+                    self.end(.failure(Self.error(7, "Madeira's JIT helper did not start. Choose StikDebug in Settings → JIT, or reinstall Madeira and keep its app extensions if your sideloader asks." + MadeiraBuiltInJIT.liveContainerHint)))
                     return
                 }
                 LogStore.shared.log("[jit-helper] \(self.operation): started \(identifier) as pid \(self.shim.pid(forRequestIdentifier: uuid))")

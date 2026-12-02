@@ -103,8 +103,14 @@ require("targetPID: targetPID" in helper_enable
         and "script: .customBase64(scriptBase64)" in helper_enable
         and "forceScript: true" in helper_enable,
         "the helper attaches to Madeira and forces its custom script")
-require('getenv("LC_HOME_PATH")' in host,
-        "built-in JIT is disabled under LiveContainer")
+# Fork: built-in JIT is allowed inside LiveContainer (its Helper Process Support runs the
+# helper in LiveProcess); a failed helper start there names the setting to turn on.
+reason = host[host.index("static var unavailableReason"):host.index("static var isAvailable")]
+require("LC_HOME_PATH" not in reason,
+        "built-in JIT is not refused under LiveContainer")
+require('getenv("LC_HOME_PATH")' in host and "Helper Process Support" in host
+        and host.count("liveContainerHint") >= 3,
+        "helper-start failures inside LiveContainer point to Helper Process Support")
 
 # Packaging: both targets share Codable messages; only the helper links the
 # device-only StikJIT framework; the script and helper are embedded in the app.
