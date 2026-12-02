@@ -93,7 +93,11 @@ REF_PATCH_DIR=""
 for p in "$BUILD_DIR"/patches/[0-9]*.patch; do
     [ -f "$p" ] || continue
     if [ -n "$REF_PATCH_DIR" ]; then
-        ref_copy=$(ls "$REF_PATCH_DIR/$(basename "$p" | cut -d- -f1)"-*.patch 2>/dev/null | head -1)
+        # A glob, not ls: with pipefail a patch with no copy must not stop the build.
+        ref_copy=""
+        for c in "$REF_PATCH_DIR/$(basename "$p" | cut -d- -f1)"-*.patch; do
+            if [ -f "$c" ]; then ref_copy="$c"; break; fi
+        done
         if [ -n "$ref_copy" ]; then
             echo "using the $VKD3D_REF copy: $(basename "$ref_copy")" | tee -a "$VKD3D_WORK/patches.txt"
             p="$ref_copy"
