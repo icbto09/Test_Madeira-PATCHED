@@ -11,8 +11,12 @@ Offer sparseBinding and sparseResidencyBuffer (and VK_QUEUE_SPARSE_BINDING_BIT o
 the one queue family) when Metal makes a placement sparse buffer (Metal 4,
 newBufferWithLength:options:placementSparsePageSize:, 64 KiB pages, D3D12's tile
 size):
-- vkCreateBuffer with VK_BUFFER_CREATE_SPARSE_BINDING_BIT makes one, adds it to the
-  residency set and takes its GPU address; memory requirements align to 64 KiB.
+- vkCreateBuffer with VK_BUFFER_CREATE_SPARSE_BINDING_BIT makes one, private (Metal
+  asserts on a shared one: "Invalid Storage Mode 0 for Placement Sparse Buffer"; the
+  tiles still come from the shared heaps and the CPU never maps a sparse buffer),
+  adds it to the residency set and takes its GPU address; memory requirements align
+  to 64 KiB. Support is asked of the device (supportsPlacementSparse) before a probe
+  buffer is made, since Metal asserts instead of returning nil.
 - Heaps of a whole number of 64 KiB tiles get maxCompatiblePlacementSparsePageSize
   64 KiB so they can back those tiles.
 - vkQueueBindSparse buffer binds become MTL4CommandQueue
@@ -64,35 +68,54 @@ index fc8cd21..df21f05 100644
  #endif /* MTL_BUFFER_H */
 \ No newline at end of file
 diff --git a/src/kosmickrisp/bridge/mtl_buffer.m b/src/kosmickrisp/bridge/mtl_buffer.m
-index dedb309..a17b44b 100644
+index dedb309..8047a13 100644
 --- a/src/kosmickrisp/bridge/mtl_buffer.m
 +++ b/src/kosmickrisp/bridge/mtl_buffer.m
-@@ -11,6 +11,8 @@
+@@ -11,6 +11,9 @@
  
  #include <Metal/MTLBuffer.h>
  #include <Metal/MTLTexture.h>
 +#include <Metal/Metal.h>
++#include <objc/message.h>
 +#include <stdlib.h>
  
  uint64_t
  mtl_buffer_get_length(mtl_buffer *buffer)
-@@ -76,3 +78,64 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
+@@ -76,3 +79,82 @@ mtl_new_texture_with_descriptor_linear(mtl_buffer *buffer,
     }
  }
  
 +
-+/* Madeira (kosmickrisp-ios-0041): placement sparse buffers, see mtl_buffer.h. */
++/* Madeira (kosmickrisp-ios-0041): placement sparse buffers, see mtl_buffer.h.
++ * Metal refuses a shared placement sparse buffer with an assertion ("Invalid
++ * Storage Mode 0 for Placement Sparse Buffer"), not a nil, so the buffer is
++ * always private (its tiles still come from KosmicKrisp's shared heaps; the
++ * CPU never maps a sparse buffer), and support is asked of the device
++ * (supportsPlacementSparse) instead of trying one. */
++static MTLResourceOptions
++mtl_placement_sparse_options(enum mtl_resource_options options)
++{
++   MTLResourceOptions o = (MTLResourceOptions)options;
++   o &= ~(MTLResourceOptions)MTLResourceStorageModeMask;
++   o &= ~(MTLResourceOptions)MTLResourceCPUCacheModeMask;
++   return o | MTLResourceStorageModePrivate;
++}
++
 +bool
 +mtl_device_supports_placement_sparse_buffers(mtl_device *device,
 +                                             enum mtl_resource_options options)
 +{
 +   @autoreleasepool {
 +      id<MTLDevice> dev = (id<MTLDevice>)device;
-+      if (![dev respondsToSelector:@selector(newBufferWithLength:options:placementSparsePageSize:)])
++      SEL supports = NSSelectorFromString(@"supportsPlacementSparse");
++      if (![dev respondsToSelector:supports] ||
++          ![dev respondsToSelector:@selector(newBufferWithLength:options:placementSparsePageSize:)])
++         return false;
++      if (!((BOOL (*)(id, SEL))objc_msgSend)(dev, supports))
 +         return false;
 +      id<MTLBuffer> probe =
 +         [dev newBufferWithLength:MTL_PLACEMENT_SPARSE_TILE_B
-+                          options:(MTLResourceOptions)options
++                          options:mtl_placement_sparse_options(options)
 +          placementSparsePageSize:MTLSparsePageSize64];
 +      if (probe == nil)
 +         return false;
@@ -108,7 +131,7 @@ index dedb309..a17b44b 100644
 +   @autoreleasepool {
 +      id<MTLDevice> dev = (id<MTLDevice>)device;
 +      return [dev newBufferWithLength:(NSUInteger)size_B
-+                              options:(MTLResourceOptions)options
++                              options:mtl_placement_sparse_options(options)
 +               placementSparsePageSize:MTLSparsePageSize64];
 +   }
 +}
