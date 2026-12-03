@@ -1,0 +1,152 @@
+KosmicKrisp: [frame] one line a second with frame rate, GPU busy time and CPU load
+
+Madeira, 2026-12-02. MIT, like Mesa.
+
+PRAGMATA is playable, and Madeira's FPS counter reads 0 under vkd3d-proton, so
+nothing says whether its frame rate is held by the GPU or by the CPU (the x86
+translator). While frames are presented, print once a second: frames, average
+and worst present-to-present time, the GPU time of the Metal command buffers
+that finished (feedback handler GPUEndTime - GPUStartTime; overlapping work
+counts twice), the number of commits, and the process CPU time (getrusage)
+as a share of one core:
+"[frame] F fps (avg A ms, worst W ms) | GPU busy G ms/s (P%), C commits | CPU U%
+of one core". The Metal WSI calls madeira_frame_presented() (weak) at each
+present. MADEIRA_FRAME_LOG=0 turns it off.
+
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 93c42bc..d840b8b 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -49,9 +49,94 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
+    util_dynarray_append(&queue->free_cmd_buffers, &cmd->vk);
+ }
+ 
++/* Madeira (kosmickrisp-ios-0048): one line a second while frames are presented,
++ * to tell a GPU-bound frame rate from a CPU-bound one:
++ * "[frame] F fps (avg A ms, worst W ms) | GPU busy G ms/s (P%), C commits |
++ * CPU U% of one core". GPU busy adds up each Metal command buffer's
++ * GPUEndTime - GPUStartTime (feedback handler), so overlapping work counts
++ * twice; CPU is the whole process (getrusage), translator included.
++ * MADEIRA_FRAME_LOG=0 turns it off. */
++#include <sys/resource.h>
++#include "util/os_time.h"
++#include "util/simple_mtx.h"
++
++static int64_t kk_frame_gpu_busy_ns;
++static int32_t kk_frame_commits;
++
++static bool
++kk_frame_log_on(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("MADEIRA_FRAME_LOG");
++      on = !(e && e[0] == '0');
++   }
++   return on;
++}
++
++static int64_t
++kk_process_cpu_us(void)
++{
++   struct rusage ru;
++   if (getrusage(RUSAGE_SELF, &ru) != 0)
++      return 0;
++   return (int64_t)ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec +
++          (int64_t)ru.ru_stime.tv_sec * 1000000 + ru.ru_stime.tv_usec;
++}
++
++void
++madeira_frame_presented(void)
++{
++   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++   static int64_t window_ns, last_ns, worst_ns, cpu_us;
++   static uint32_t frames;
++
++   if (!kk_frame_log_on())
++      return;
++   const int64_t now = os_time_get_nano();
++   simple_mtx_lock(&lock);
++   if (window_ns == 0) {
++      window_ns = last_ns = now;
++      cpu_us = kk_process_cpu_us();
++      p_atomic_set(&kk_frame_gpu_busy_ns, 0);
++      p_atomic_set(&kk_frame_commits, 0);
++      simple_mtx_unlock(&lock);
++      return;
++   }
++   const int64_t interval = now - last_ns;
++   last_ns = now;
++   frames++;
++   if (interval > worst_ns)
++      worst_ns = interval;
++
++   const int64_t span = now - window_ns;
++   if (span >= 1000000000ll) {
++      const int64_t cpu_now = kk_process_cpu_us();
++      const int64_t gpu = p_atomic_xchg(&kk_frame_gpu_busy_ns, 0);
++      const int32_t commits = p_atomic_xchg(&kk_frame_commits, 0);
++      const double secs = (double)span / 1e9;
++      fprintf(stderr,
++              "[frame] %.1f fps (avg %.1f ms, worst %.1f ms) | GPU busy %.0f ms/s "
++              "(%.0f%%), %d commits | CPU %.0f%% of one core\n",
++              frames / secs, (double)span / 1e6 / frames, (double)worst_ns / 1e6,
++              (double)gpu / 1e6 / secs, (double)gpu / (double)span * 100.0,
++              commits, (double)(cpu_now - cpu_us) / 1e4 / secs);
++      window_ns = now;
++      cpu_us = cpu_now;
++      frames = 0;
++      worst_ns = 0;
++   }
++   simple_mtx_unlock(&lock);
++}
++
+ static void
+ check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
+ {
++   if (data->gpu_end > data->gpu_start) { /* Madeira 0048 */
++      p_atomic_add(&kk_frame_gpu_busy_ns,
++                   (int64_t)((data->gpu_end - data->gpu_start) * 1e9));
++      p_atomic_inc(&kk_frame_commits);
++   }
+    static unsigned traced;
+    if (traced < 40 || data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
+       traced++;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index f904c6c..3432fbc 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -45,6 +45,9 @@ VkResult kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+ 
+ void kk_queue_finish(struct kk_device *dev, struct kk_queue *queue);
+ 
++/* Madeira 0048: frame timing; the Metal WSI calls it at each present. */
++void madeira_frame_presented(void);
++
+ /* Madeira 0044 */
+ bool kk_sparse_dummy_tile_enabled(void);
+ void kk_sparse_buffer_created(struct kk_device *dev, mtl_buffer *buffer,
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index aacd90a..143b037 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -34,6 +34,10 @@ static atomic_uint kk_wsi_trace_n[4];
+       }                                                                       \
+    } while (0)
+ 
++/* Madeira (kosmickrisp-ios-0048): frame timing, kept in KosmicKrisp's
++ * kk_queue.c (weak so a build without it still links). */
++extern void madeira_frame_presented(void) __attribute__((weak));
++
+ struct wsi_metal {
+    struct wsi_interface base;
+ 
+@@ -772,6 +776,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ #else
+    bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
+ #endif
++   if (madeira_frame_presented) /* Madeira 0048 */
++      madeira_frame_presented();
+    kk_wsi_trace(1, "present image=%u id=%llu wait=%d layer=%ux%u chain=%ux%u\n", image_index,
+                 (unsigned long long)present_id, present_id && wsi_chain->present_wait_enabled,
+                 width, height, chain->extent.width, chain->extent.height);

@@ -115,4 +115,6 @@ licence (MIT).
 - `kosmickrisp-ios-0047-retire-big-allocators.patch` (fork, PRAGMATA): allocators holding more than
   `MADEIRA_KK_ALLOCATOR_TRIM_MB` (default 32) are retired and released once every command buffer encoded in
   them is done (PRAGMATA: 1.66 GB in 43 allocators at its menu). `MADEIRA_KK_ALLOCATOR_TRIM_MB=0` turns it off.
+- `kosmickrisp-ios-0048-frame-log.patch` (fork, PRAGMATA): "[frame]" once a second while presenting: fps,
+  average and worst frame time, GPU busy time, commits and process CPU load. `MADEIRA_FRAME_LOG=0` turns it off.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
