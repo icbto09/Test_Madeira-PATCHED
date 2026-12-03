@@ -110,4 +110,6 @@ licence (MIT).
 - `kosmickrisp-ios-0045-sparse-heaps-only-big.patch` (fork, PRAGMATA): only heaps of
   `MADEIRA_KK_SPARSE_HEAP_MIN_MB` (default 8) or more are made able to back sparse tiles; PRAGMATA's
   hundreds of small menu heaps each seemed to cost about 4 MiB more with it.
+- `kosmickrisp-ios-0046-allocator-census.patch` (fork, PRAGMATA): "[kk-mem] command allocators hold X MiB
+  now": the sum of MTL4CommandAllocator.allocatedSize over every live allocator. Log only.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.

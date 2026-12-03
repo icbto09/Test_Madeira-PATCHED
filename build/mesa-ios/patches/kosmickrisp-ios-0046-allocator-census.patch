@@ -1,0 +1,133 @@
+KosmicKrisp: [kk-mem] what the live Metal 4 command allocators hold
+
+Madeira, 2026-12-02. MIT, like Mesa.
+
+0045 did not move it either: as PRAGMATA's main menu starts rendering, graphics
+memory outside KosmicKrisp's heaps still rises from 0.25 to 1.6 GB, while the
+heaps grow by 136 MiB (287 -> 573 of them, app memory +116 MiB, command buffers
++35 MiB), vkd3d-proton's live total by 150 MiB, and Metal's currentAllocatedSize
+not at all. 0043's census saw single MTL4 command allocators at 131 MiB, and an
+allocator keeps its capacity through a reset. Keep a list of every live
+allocator and add up MTL4CommandAllocator.allocatedSize at each census tick:
+"[kk-mem] command allocators hold X MiB now (N live, largest X MiB)". Log only.
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 3786527..8b68393 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "kk_bo.h"
++#include "kk_cmd_pool.h"
+ 
+ #include "kk_device.h"
+ #include "kk_physical_device.h"
+@@ -213,6 +214,18 @@ kk_mem_census_tick(struct kk_device *dev)
+            (long long)(p_atomic_read(&kk_mc.shader_msl_peak) >> 20),
+            (unsigned long long)(mtl >> 20), avail_MB);
+ 
++   {
++      /* Madeira 0046 */
++      uint32_t n;
++      uint64_t total, largest;
++      kk_cmd_pool_allocator_bytes(&n, &total, &largest);
++      if (n)
++         fprintf(stderr,
++                 "[kk-mem] command allocators hold %llu MiB now (%u live, "
++                 "largest %llu MiB)\n",
++                 (unsigned long long)(total >> 20), n,
++                 (unsigned long long)(largest >> 20));
++   }
+    if (p_atomic_read(&kk_mc.allocators))
+       fprintf(stderr,
+               "[kk-mem] command allocators %d; resets %d gave back %lld MiB, "
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 4ea161e..522ba2b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -11,6 +11,50 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++#include "util/simple_mtx.h"
++#include "util/u_dynarray.h"
++
++/* Madeira (kosmickrisp-ios-0046): every live MTL4 command allocator, so the
++ * census can add up what they hold (MTL4CommandAllocator.allocatedSize). An
++ * allocator keeps the memory of everything encoded in it, and a reset keeps
++ * its capacity; PRAGMATA's largest held 131 MiB. */
++static simple_mtx_t kk_live_allocators_lock = SIMPLE_MTX_INITIALIZER;
++static struct util_dynarray kk_live_allocators; /* zeroed: an empty dynarray */
++
++static void
++kk_live_allocator_add(mtl_command_allocator *allocator)
++{
++   simple_mtx_lock(&kk_live_allocators_lock);
++   util_dynarray_append(&kk_live_allocators, allocator);
++   simple_mtx_unlock(&kk_live_allocators_lock);
++}
++
++static void
++kk_live_allocator_remove(mtl_command_allocator *allocator)
++{
++   simple_mtx_lock(&kk_live_allocators_lock);
++   util_dynarray_delete_unordered(&kk_live_allocators, mtl_command_allocator *,
++                                  allocator);
++   simple_mtx_unlock(&kk_live_allocators_lock);
++}
++
++void
++kk_cmd_pool_allocator_bytes(uint32_t *count, uint64_t *total, uint64_t *largest)
++{
++   *count = 0;
++   *total = 0;
++   *largest = 0;
++   simple_mtx_lock(&kk_live_allocators_lock);
++   util_dynarray_foreach(&kk_live_allocators, mtl_command_allocator *, a) {
++      const uint64_t b = mtl_command_allocator_get_allocated_size(*a);
++      (*count)++;
++      *total += b;
++      if (b > *largest)
++         *largest = b;
++   }
++   simple_mtx_unlock(&kk_live_allocators_lock);
++}
++
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
+@@ -100,8 +144,10 @@ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+ 
+    struct kk_device *dev = kk_cmd_pool_device(pool);
+    mtl_command_allocator *allocator = mtl_new_command_allocator(dev->mtl_handle);
+-   if (allocator)
++   if (allocator) {
+       kk_mem_census_allocator(1, 0); /* Madeira 0043 */
++      kk_live_allocator_add(allocator); /* Madeira 0046 */
++   }
+    return allocator;
+ }
+ 
+@@ -203,6 +249,7 @@ kk_cmd_pool_release_mtl_objects(struct kk_cmd_pool *pool)
+ {
+    util_dynarray_foreach(&pool->metal.free_allocators, mtl_command_allocator *,
+                          allocator) {
++      kk_live_allocator_remove(*allocator); /* Madeira 0046 */
+       mtl_release(*allocator);
+    }
+    util_dynarray_clear(&pool->metal.free_allocators);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index 196f398..39246c1 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -57,6 +57,9 @@ void kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos);
+ mtl_command_allocator *kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool);
+ /* Madeira 0043 */
+ bool kk_cmd_pool_reset_allocators(void);
++/* Madeira 0046: live MTL4 command allocators and what they hold. */
++void kk_cmd_pool_allocator_bytes(uint32_t *count, uint64_t *total,
++                                 uint64_t *largest);
+ void kk_cmd_pool_reset_allocator(mtl_command_allocator *allocator);
+ 
+ void kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
