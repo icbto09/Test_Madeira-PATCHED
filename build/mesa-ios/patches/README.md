@@ -117,4 +117,14 @@ licence (MIT).
   them is done (PRAGMATA: 1.66 GB in 43 allocators at its menu). `MADEIRA_KK_ALLOCATOR_TRIM_MB=0` turns it off.
 - `kosmickrisp-ios-0048-frame-log.patch` (fork, PRAGMATA): "[frame]" once a second while presenting: fps,
   average and worst frame time, GPU busy time, commits and process CPU load. `MADEIRA_FRAME_LOG=0` turns it off.
+- `kosmickrisp-ios-0049-cache-key-on-shader-sources.patch` (fork, PRAGMATA): the pipeline cache UUID and the
+  disk shader cache key on a digest of the Mesa sources that can change shader output
+  (`build/mesa-ios/shader-src-id.py`, run by `build-kosmickrisp.sh`, writes `kk_shader_src_id.h`) plus
+  `struct kk_device_info`, not on the driver build-id, so a build that changes only runtime code keeps the
+  cache (build 181.82 lost it and PRAGMATA needed six launches to get past loading). "[kk-cache-key]" line at
+  start. `MADEIRA_KK_CACHE_KEY=build` keys on the driver build again.
+- `kosmickrisp-ios-0050-sparse-typed-views-null.patch` (fork, PRAGMATA): a texel-buffer view of a sparse
+  buffer gets no Metal texture (null descriptor) instead of an error, so vkd3d-proton writes the rest of the
+  D3D12 descriptor; logged as "[kk-sparse] typed view #N on a sparse buffer". Meant with
+  `VKD3D_CONFIG=mutable_single_set`. `MADEIRA_KK_SPARSE_TYPED_VIEW=fail` restores the error.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.

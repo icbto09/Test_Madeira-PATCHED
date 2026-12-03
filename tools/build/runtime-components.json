@@ -216,6 +216,7 @@
     "inputs": [
       "tools/build/runtime-components.json",
       "build/mesa-ios/build-kosmickrisp.sh",
+      "build/mesa-ios/shader-src-id.py",
       "build/mesa-ios/kosmickrisp-ios-arm64.cross",
       "build/mesa-ios/patches/kosmickrisp-*.patch",
       "tools/build/prepare-graphics.sh",

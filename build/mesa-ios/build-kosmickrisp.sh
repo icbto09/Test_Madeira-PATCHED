@@ -51,6 +51,17 @@ for p in "$HERE"/patches/kosmickrisp-ios-*.patch; do
     fi
 done
 
+# kosmickrisp-ios-0049: the shader caches key on a digest of the sources that
+# can change shader output, not the driver build-id. Rewritten only when it
+# changes, so ninja rebuilds just what includes it.
+python3 "$HERE/shader-src-id.py" "$SRC" > "$SRC/src/kosmickrisp/vulkan/kk_shader_src_id.h.new"
+if cmp -s "$SRC/src/kosmickrisp/vulkan/kk_shader_src_id.h.new" "$SRC/src/kosmickrisp/vulkan/kk_shader_src_id.h"; then
+    rm "$SRC/src/kosmickrisp/vulkan/kk_shader_src_id.h.new"
+else
+    mv "$SRC/src/kosmickrisp/vulkan/kk_shader_src_id.h.new" "$SRC/src/kosmickrisp/vulkan/kk_shader_src_id.h"
+fi
+tail -1 "$SRC/src/kosmickrisp/vulkan/kk_shader_src_id.h"
+
 # Step 1: build-machine compilers.
 if [ ! -x "$TOOLS/bin/kk_clc" ]; then
     mkdir -p "$WORK"

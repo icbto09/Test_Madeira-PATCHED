@@ -1,0 +1,102 @@
+KosmicKrisp: a typed view of a sparse buffer gets a null texture, not an error
+
+Madeira, 2026-12-03. MIT, like Mesa.
+
+Metal makes no texture (texel-buffer view) over a placement sparse buffer
+(0041). kk_CreateBufferView returned VK_ERROR_OUT_OF_DEVICE_MEMORY for one, and
+vkd3d-proton then returned from CreateShaderResourceView /
+CreateUnorderedAccessView before it wrote the descriptor's other half, the raw
+storage-buffer one. PRAGMATA gives every reserved buffer such views (75 failed
+in one run), so with sparse buffers on its raw reads of them found nothing and
+the game rendered black; MADEIRA_KK_SPARSE_BUFFERS=0 was the workaround, at
+~1 GB.
+
+Such a view now has no Metal texture, as an empty view already had: its
+descriptor is a null one (reads return 0, writes are dropped) and the D3D12
+descriptor is written whole. With VKD3D_CONFIG=mutable_single_set vkd3d-proton
+makes no typed companion for a raw or structured descriptor, so only genuinely
+typed views (Buffer<T>, RWBuffer<T>) of a sparse buffer arrive here. Each is
+logged, the first 32 then at powers of two:
+"[kk-sparse] typed view #N on a sparse buffer: <format>, E elements at offset
+O; no Metal texture, the shader sees a null view". If those turn out to be
+read by the game, they need texel-buffer emulation in the shader.
+MADEIRA_KK_SPARSE_TYPED_VIEW=fail restores the error.
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+index 9022073..cbafc23 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -6,9 +6,12 @@
+  */
+ 
+ #include "kk_buffer_view.h"
++#include "util/u_atomic.h"
+ #include "util/u_debug.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include "kk_buffer.h"
+ #include "kk_device.h"
+@@ -135,6 +138,43 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+    };
+    struct kk_buffer *buffer =
+       container_of(view->vk.buffer, struct kk_buffer, vk);
++
++   /* Madeira 0050: Metal makes no texture over a placement sparse buffer
++    * (KosmicKrisp 0041), and a failed view made vkd3d-proton return from
++    * CreateShaderResourceView/CreateUnorderedAccessView before it wrote the
++    * view's other half, the raw storage-buffer descriptor, so a reserved
++    * buffer's raw reads saw nothing (PRAGMATA rendered black with sparse
++    * buffers on). Give such a view no texture instead, as for an empty view:
++    * its descriptor is a null one (reads 0, writes dropped) and the rest of
++    * the D3D12 descriptor is written. With VKD3D_CONFIG=mutable_single_set,
++    * vkd3d-proton makes no typed view for a raw or structured descriptor at
++    * all, so what lands here is a real typed view; the log names its format.
++    * MADEIRA_KK_SPARSE_TYPED_VIEW=fail restores the error. */
++   if (buffer->sparse) {
++      static unsigned sparse_views;
++      static int fail = -1;
++      if (fail < 0) {
++         const char *e = getenv("MADEIRA_KK_SPARSE_TYPED_VIEW");
++         fail = e && !strcmp(e, "fail");
++      }
++      unsigned n = p_atomic_inc_return(&sparse_views);
++      if (n <= 32 || (n & (n - 1)) == 0)
++         fprintf(stderr,
++                 "[kk-sparse] typed view #%u on a sparse buffer: %s, %llu "
++                 "elements at offset %llu; %s\n",
++                 n, util_format_short_name(p_format),
++                 (unsigned long long)view->vk.elements,
++                 (unsigned long long)view->vk.offset,
++                 fail ? "refused (MADEIRA_KK_SPARSE_TYPED_VIEW=fail)"
++                      : "no Metal texture, the shader sees a null view");
++      if (fail) {
++         vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
++         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      }
++      *pBufferView = kk_buffer_view_to_handle(view);
++      return VK_SUCCESS;
++   }
++
+    view->mtl_texel_buffer_handle = mtl_new_texture_with_descriptor_linear(
+       buffer->metal.handle, &layout,
+       kk_buffer_mtl_offset(buffer, view->vk.offset));
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index 9392375..cb209b7 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -236,8 +236,10 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
+    if (bufferView != VK_NULL_HANDLE) {
+       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
+ 
+-      /* A view of zero elements has no texture */
+-      assert(view->texel_buffer_gpu_id || view->vk.elements == 0);
++      /* A view of zero elements, or of a sparse buffer (Madeira 0050), has
++       * no texture */
++      assert(view->texel_buffer_gpu_id || view->vk.elements == 0 ||
++             container_of(view->vk.buffer, struct kk_buffer, vk)->sparse);
+ 
+       desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
+    }

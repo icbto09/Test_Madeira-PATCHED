@@ -1,0 +1,86 @@
+KosmicKrisp: key the shader caches on the sources that change shader output
+
+Madeira, 2026-12-03. MIT, like Mesa.
+
+Upstream keys the pipeline cache UUID and the disk shader cache on the driver's
+build-id, so any rebuild throws every cached shader away. Build 181.82 changed
+only the queue and the WSI (0048, a log line), and PRAGMATA then compiled
+~37000 shaders while loading; the compile memory (~250-500 MB outside the GPU
+heaps) got it killed before gameplay on five launches, each one caching a bit
+more, until the sixth got in.
+
+build/mesa-ios/build-kosmickrisp.sh now runs build/mesa-ios/shader-src-id.py
+after the patches, which writes src/kosmickrisp/vulkan/kk_shader_src_id.h with
+a digest of every Mesa source file under src/ except a list of runtime-only
+ones (queue, command pools and buffers, memory, sync, WSI, physical-device
+features, the Metal buffer/heap/queue bridge). The key is that digest plus
+struct kk_device_info (MSL version, Apple GPU family, limits) and the
+workaround settings that were already in it. vkd3d-proton's own pipeline cache
+follows pipelineCacheUUID, so it keeps its entries too.
+
+One line at start: "[kk-cache-key] shader sources <digest>, msl N, apple
+family N". MADEIRA_KK_CACHE_KEY=build keys on the whole driver build again (as
+does a build without the header).
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index f3f821b..60b1c47 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -35,6 +35,16 @@
+ #include "vk_drm_syncobj.h"
+ #include "vk_shader_module.h"
+ 
++/* Madeira (kosmickrisp-ios-0049): build/mesa-ios/build-kosmickrisp.sh writes
++ * this header with a digest of the Mesa sources that can change shader output.
++ * Without it (a build outside that script) the cache keys on the driver build,
++ * as upstream does. */
++#if defined(__has_include)
++#if __has_include("kk_shader_src_id.h")
++#include "kk_shader_src_id.h"
++#endif
++#endif
++
+ static uint32_t
+ kk_get_vk_version()
+ {
+@@ -983,8 +993,38 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    blake3_hasher blake3_ctx;
+    _mesa_blake3_init(&blake3_ctx);
+ 
+-   _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+-                       sizeof(instance->driver_build_sha));
++   /* Madeira 0049: upstream keys the pipeline and disk caches on the driver's
++    * build-id, so a build that only changed, say, the queue or a log line threw
++    * away every cached shader (PRAGMATA then compiled ~37000 shaders while
++    * loading, and the compile memory got it killed for five launches). Key on
++    * a digest of the sources that can change shader output instead, plus the
++    * device facts the compiler reads. MADEIRA_KK_CACHE_KEY=build keys on the
++    * whole driver build again. */
++   const char *key_env = getenv("MADEIRA_KK_CACHE_KEY");
++   bool key_on_sources = !(key_env && !strcmp(key_env, "build"));
++#ifdef MADEIRA_KK_SHADER_SRC_ID
++   static const char kk_src_id[] = MADEIRA_KK_SHADER_SRC_ID;
++#else
++   static const char kk_src_id[] = "";
++   key_on_sources = false;
++#endif
++   if (key_on_sources) {
++      static const char kk_key_kind[] = "madeira-shader-sources-v1";
++      _mesa_blake3_update(&blake3_ctx, kk_key_kind, sizeof(kk_key_kind));
++      _mesa_blake3_update(&blake3_ctx, kk_src_id, sizeof(kk_src_id));
++      _mesa_blake3_update(&blake3_ctx, &pdev->info, sizeof(pdev->info));
++      fprintf(stderr,
++              "[kk-cache-key] shader sources %s, msl %u, apple family %u "
++              "(MADEIRA_KK_CACHE_KEY=build keys on the whole driver build)\n",
++              kk_src_id, (unsigned)pdev->info.msl_version,
++              (unsigned)pdev->info.gpu_apple_family);
++   } else {
++      _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
++                          sizeof(instance->driver_build_sha));
++      fprintf(stderr, "[kk-cache-key] driver build (%s)\n",
++              kk_src_id[0] ? "MADEIRA_KK_CACHE_KEY=build"
++                           : "no kk_shader_src_id.h in this build");
++   }
+    /* Workarounds change the generated shaders */
+    _mesa_blake3_update(&blake3_ctx, &pdev->settings.disabled_workarounds,
+                        sizeof(pdev->settings.disabled_workarounds));
