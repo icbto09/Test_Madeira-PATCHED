@@ -112,4 +112,7 @@ licence (MIT).
   hundreds of small menu heaps each seemed to cost about 4 MiB more with it.
 - `kosmickrisp-ios-0046-allocator-census.patch` (fork, PRAGMATA): "[kk-mem] command allocators hold X MiB
   now": the sum of MTL4CommandAllocator.allocatedSize over every live allocator. Log only.
+- `kosmickrisp-ios-0047-retire-big-allocators.patch` (fork, PRAGMATA): allocators holding more than
+  `MADEIRA_KK_ALLOCATOR_TRIM_MB` (default 32) are retired and released once every command buffer encoded in
+  them is done (PRAGMATA: 1.66 GB in 43 allocators at its menu). `MADEIRA_KK_ALLOCATOR_TRIM_MB=0` turns it off.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.

@@ -1,0 +1,348 @@
+KosmicKrisp: retire Metal 4 command allocators that grew big, once their work is done
+
+Madeira, 2026-12-02. MIT, like Mesa.
+
+0046 found it: once PRAGMATA's main menu renders, its 43 live MTL4 command
+allocators hold 1.66 GB (the largest 131 MiB), matching the 1.7 GB of graphics
+memory outside KosmicKrisp's heaps, at a footprint of 8.1 GB of the 8 GB limit.
+An allocator keeps its high-water capacity for good (0043's resets did not shrink
+them), and KosmicKrisp hands the same few allocators from command buffer to
+command buffer, so each settles at the size of the biggest work ever encoded in
+it.
+
+Each live allocator now counts the command buffers whose encoded work may still
+need it: a command buffer holds a reference from vkBeginCommandBuffer until its
+commit's feedback handler runs (the GPU is done), or until it is reset or freed
+without a commit. An allocator that comes back to the pool holding more than
+MADEIRA_KK_ALLOCATOR_TRIM_MB (default 32; 0 keeps every allocator, as before) is
+retired: never handed out again, released when its last reference goes; the
+next command buffer gets a fresh one. "[kk-mem] retiring command allocator #N
+holding X MiB" says so. Not used with MADEIRA_KK_RESET_ALLOCATORS=1.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 6604ad0..daee6d4 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -77,6 +77,17 @@ end_recording(struct kk_cmd_buffer *cmd)
+    cmd->metal.allocator = NULL;
+ }
+ 
++/* Madeira 0047: let go of the allocator this command buffer's work was in,
++ * when the work was never committed (a commit hands the hold to the commit's
++ * feedback handler, kk_queue.c). */
++void
++kk_cmd_buffer_drop_allocator_ref(struct kk_cmd_buffer *cmd)
++{
++   mtl_command_allocator *a = cmd->metal.ref_allocator;
++   cmd->metal.ref_allocator = NULL;
++   kk_cmd_pool_allocator_unref(a);
++}
++
+ /* Madeira 0043: the command buffer's work is done (it is being reset, begun
+  * again or freed, none of which Vulkan allows while it is pending): reset its
+  * allocator. With give_back it also goes back to the pool. */
+@@ -105,6 +116,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
+    kk_cmd_buffer_reset_allocator(cmd, true); /* Madeira 0043 */
++   kk_cmd_buffer_drop_allocator_ref(cmd);    /* Madeira 0047 */
+    if (cmd->metal.cmd_buf)
+       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
+    cmd->metal.cmd_buf = NULL;
+@@ -188,6 +200,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+    /* Ensure closed command buffer so we can start it again */
+    end_recording(cmd);
+    kk_cmd_buffer_reset_allocator(cmd, false); /* Madeira 0043 */
++   kk_cmd_buffer_drop_allocator_ref(cmd);     /* Madeira 0047 */
+    kk_cmd_release_resources(dev, cmd);
+ 
+    cmd->uploader.bo = NULL;
+@@ -249,6 +262,10 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+       if (cmd->metal.allocator == NULL)
+          goto fail_allocator;
+    }
++   /* Madeira 0047: hold the allocator until this recording's work is done. */
++   kk_cmd_buffer_drop_allocator_ref(cmd);
++   cmd->metal.ref_allocator = cmd->metal.allocator;
++   kk_cmd_pool_allocator_ref(cmd->metal.ref_allocator);
+    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
+ 
+    return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index ef52b4f..845c198 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -234,11 +234,18 @@ struct kk_ts_stage_entry {
+    uint32_t index;
+ };
+ 
++struct kk_cmd_buffer;
++/* Madeira 0047 */
++void kk_cmd_buffer_drop_allocator_ref(struct kk_cmd_buffer *cmd);
++
+ struct kk_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
+    struct {
+       mtl_command_allocator *allocator;
++      /* Madeira 0047: the allocator this command buffer's encoded work is in,
++       * with a reference held until the work is done (kk_cmd_pool.c). */
++      mtl_command_allocator *ref_allocator;
+       mtl_command_buffer *cmd_buf;
+       mtl_render_encoder *render;
+       mtl_compute_encoder *compute;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 0991ffb..94b0e98 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -21,31 +21,160 @@
+ 
+ #include "util/simple_mtx.h"
+ #include "util/u_dynarray.h"
++#include "util/u_atomic.h"
++
++#include <assert.h>
+ 
+ /* Madeira (kosmickrisp-ios-0046): every live MTL4 command allocator, so the
+- * census can add up what they hold (MTL4CommandAllocator.allocatedSize). An
+- * allocator keeps the memory of everything encoded in it, and a reset keeps
+- * its capacity; PRAGMATA's largest held 131 MiB. */
++ * census can add up what they hold (MTL4CommandAllocator.allocatedSize).
++ *
++ * Madeira (kosmickrisp-ios-0047): 0046 found them holding 1.66 GB of
++ * PRAGMATA's 8 GB once its menu rendered (43 allocators, the largest 131 MiB):
++ * an allocator keeps its high-water capacity for good, and KosmicKrisp hands
++ * the same few allocators from command buffer to command buffer. Now each
++ * entry counts the command buffers whose encoded work may still need its
++ * memory: a command buffer holds a reference from the moment it takes the
++ * allocator until its commit's feedback handler runs (the GPU is done with
++ * it), or until it is reset or freed without a commit. An allocator that comes
++ * back to the pool holding more than MADEIRA_KK_ALLOCATOR_TRIM_MB (default 32;
++ * 0 keeps every allocator, as before) is retired instead: never handed out
++ * again, released when its last reference goes. The next command buffer gets
++ * a fresh allocator. Not with MADEIRA_KK_RESET_ALLOCATORS=1. */
++struct kk_live_allocator {
++   mtl_command_allocator *allocator;
++   int32_t refs;
++   bool retired;
++};
++
+ static simple_mtx_t kk_live_allocators_lock = SIMPLE_MTX_INITIALIZER;
+ static struct util_dynarray kk_live_allocators; /* zeroed: an empty dynarray */
++static int64_t kk_trimmed_bytes;
++static int32_t kk_trimmed_count;
++
++static uint64_t
++kk_allocator_trim_B(void)
++{
++   static int64_t trim = -1;
++   if (trim < 0) {
++      const char *e = getenv("MADEIRA_KK_ALLOCATOR_TRIM_MB");
++      const int64_t mb = e && *e ? strtoll(e, NULL, 10) : 32;
++      trim = kk_cmd_pool_reset_allocators() || mb <= 0 ? 0 : (mb << 20);
++      fprintf(stderr, "[kk-mem] command allocators over %lld MiB are retired "
++                      "when their work is done%s\n",
++              (long long)(trim >> 20), trim ? "" : " (off)");
++   }
++   return (uint64_t)trim;
++}
++
++static struct kk_live_allocator *
++kk_live_allocator_find_locked(mtl_command_allocator *allocator)
++{
++   util_dynarray_foreach(&kk_live_allocators, struct kk_live_allocator, e) {
++      if (e->allocator == allocator)
++         return e;
++   }
++   return NULL;
++}
+ 
+ static void
+ kk_live_allocator_add(mtl_command_allocator *allocator)
+ {
++   struct kk_live_allocator e = {.allocator = allocator};
+    simple_mtx_lock(&kk_live_allocators_lock);
+-   util_dynarray_append(&kk_live_allocators, allocator);
++   util_dynarray_append(&kk_live_allocators, e);
+    simple_mtx_unlock(&kk_live_allocators_lock);
+ }
+ 
++/* Drops the entry; the caller releases the allocator. Lock held. */
++static void
++kk_live_allocator_drop_locked(struct kk_live_allocator *e)
++{
++   util_dynarray_delete_unordered_ptr(&kk_live_allocators,
++                                      struct kk_live_allocator, e);
++}
++
+ static void
+ kk_live_allocator_remove(mtl_command_allocator *allocator)
+ {
+    simple_mtx_lock(&kk_live_allocators_lock);
+-   util_dynarray_delete_unordered(&kk_live_allocators, mtl_command_allocator *,
+-                                  allocator);
++   struct kk_live_allocator *e = kk_live_allocator_find_locked(allocator);
++   if (e)
++      kk_live_allocator_drop_locked(e);
++   simple_mtx_unlock(&kk_live_allocators_lock);
++}
++
++void
++kk_cmd_pool_allocator_ref(mtl_command_allocator *allocator)
++{
++   if (allocator == NULL || !kk_allocator_trim_B())
++      return;
++   simple_mtx_lock(&kk_live_allocators_lock);
++   struct kk_live_allocator *e = kk_live_allocator_find_locked(allocator);
++   if (e)
++      e->refs++;
+    simple_mtx_unlock(&kk_live_allocators_lock);
+ }
+ 
++void
++kk_cmd_pool_allocator_unref(mtl_command_allocator *allocator)
++{
++   if (allocator == NULL || !kk_allocator_trim_B())
++      return;
++   bool release = false;
++   simple_mtx_lock(&kk_live_allocators_lock);
++   struct kk_live_allocator *e = kk_live_allocator_find_locked(allocator);
++   if (e) {
++      assert(e->refs > 0);
++      if (e->refs > 0)
++         e->refs--;
++      if (e->refs == 0 && e->retired) {
++         kk_live_allocator_drop_locked(e);
++         release = true;
++      }
++   }
++   simple_mtx_unlock(&kk_live_allocators_lock);
++   if (release)
++      mtl_release(allocator);
++}
++
++/* True if the allocator was retired (the pool must not keep it). */
++static bool
++kk_live_allocator_retire_if_big(mtl_command_allocator *allocator)
++{
++   const uint64_t trim = kk_allocator_trim_B();
++   if (!trim)
++      return false;
++   const uint64_t size = mtl_command_allocator_get_allocated_size(allocator);
++   if (size <= trim)
++      return false;
++
++   bool release = false, retired = false;
++   simple_mtx_lock(&kk_live_allocators_lock);
++   struct kk_live_allocator *e = kk_live_allocator_find_locked(allocator);
++   if (e) {
++      e->retired = true;
++      retired = true;
++      if (e->refs == 0) {
++         kk_live_allocator_drop_locked(e);
++         release = true;
++      }
++   }
++   simple_mtx_unlock(&kk_live_allocators_lock);
++   if (!retired)
++      return false;
++
++   p_atomic_add(&kk_trimmed_bytes, (int64_t)size);
++   const int32_t n = p_atomic_inc_return(&kk_trimmed_count);
++   if (n <= 8 || (n % 100) == 0)
++      fprintf(stderr, "[kk-mem] retiring command allocator #%d holding %llu MiB "
++                      "(%lld MiB retired so far)\n",
++              n, (unsigned long long)(size >> 20),
++              (long long)(p_atomic_read(&kk_trimmed_bytes) >> 20));
++   if (release)
++      mtl_release(allocator);
++   return true;
++}
++
+ void
+ kk_cmd_pool_allocator_bytes(uint32_t *count, uint64_t *total, uint64_t *largest)
+ {
+@@ -53,8 +182,8 @@ kk_cmd_pool_allocator_bytes(uint32_t *count, uint64_t *total, uint64_t *largest)
+    *total = 0;
+    *largest = 0;
+    simple_mtx_lock(&kk_live_allocators_lock);
+-   util_dynarray_foreach(&kk_live_allocators, mtl_command_allocator *, a) {
+-      const uint64_t b = mtl_command_allocator_get_allocated_size(*a);
++   util_dynarray_foreach(&kk_live_allocators, struct kk_live_allocator, e) {
++      const uint64_t b = mtl_command_allocator_get_allocated_size(e->allocator);
+       (*count)++;
+       *total += b;
+       if (b > *largest)
+@@ -155,6 +284,8 @@ void
+ kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+                              mtl_command_allocator *allocator)
+ {
++   if (kk_live_allocator_retire_if_big(allocator)) /* Madeira 0047 */
++      return;
+    util_dynarray_append(&pool->metal.free_allocators, allocator);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index 39246c1..6083824 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -60,6 +60,9 @@ bool kk_cmd_pool_reset_allocators(void);
+ /* Madeira 0046: live MTL4 command allocators and what they hold. */
+ void kk_cmd_pool_allocator_bytes(uint32_t *count, uint64_t *total,
+                                  uint64_t *largest);
++/* Madeira 0047: a command buffer's hold on the allocator its work is in. */
++void kk_cmd_pool_allocator_ref(mtl_command_allocator *allocator);
++void kk_cmd_pool_allocator_unref(mtl_command_allocator *allocator);
+ void kk_cmd_pool_reset_allocator(mtl_command_allocator *allocator);
+ 
+ void kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 172bb78..93c42bc 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -106,6 +106,24 @@ kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
+    return cmd->metal.cmd_buf;
+ }
+ 
++/* Madeira 0047: a commit takes over its command buffer's hold on the allocator
++ * the work is in, and lets go in the feedback handler, when the GPU is done. */
++struct kk_commit_allocator_hold {
++   mtl_feedback_handler_callback callback;
++   void *user_data;
++   mtl_command_allocator *allocator;
++};
++
++static void
++kk_commit_allocator_hold_done(struct mtl_feedback_data *data)
++{
++   struct kk_commit_allocator_hold *hold = data->user_data;
++   data->user_data = hold->user_data;
++   hold->callback(data);
++   kk_cmd_pool_allocator_unref(hold->allocator);
++   free(hold);
++}
++
+ static void
+ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+                 mtl_feedback_handler_callback callback, void *user_data)
+@@ -113,7 +131,19 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+    assert(kk_cmd_buffer_has_work(cmd));
+ 
+    mtl_commit_options *options = mtl_new_commit_options();
+-   mtl_commit_options_add_feedback_handler(options, callback, user_data);
++   struct kk_commit_allocator_hold *hold = NULL;
++   if (cmd->metal.ref_allocator != NULL)
++      hold = malloc(sizeof(*hold));
++   if (hold != NULL) {
++      hold->callback = callback;
++      hold->user_data = user_data;
++      hold->allocator = cmd->metal.ref_allocator;
++      cmd->metal.ref_allocator = NULL;
++      mtl_commit_options_add_feedback_handler(options,
++                                              kk_commit_allocator_hold_done, hold);
++   } else {
++      mtl_commit_options_add_feedback_handler(options, callback, user_data);
++   }
+ 
+    mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
+                             options);
