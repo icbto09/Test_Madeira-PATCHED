@@ -1,0 +1,236 @@
+KosmicKrisp: "[frame-gpu]" render-pass breakdown, and a GPU-busy fix for 0048
+
+Madeira, 2026-12-03. MIT, like Mesa.
+
+PRAGMATA's gameplay on 181.83 ran at 12-19 fps with the GPU busy 60-80% of
+each second, so the GPU is the main limit. On Apple's tile GPUs a render
+pass that is split part-way stores every attachment to memory and loads it
+back, and KosmicKrisp splits one for each pipeline barrier that makes an
+attachment write visible to a later read and for each compute dispatch
+recorded inside a pass. This counts them.
+
+Once a second, after the [frame] line:
+"[frame-gpu] per frame: R render passes (B split by barriers, C by compute
+inside a pass), E compute encoders, M commits; split traffic X MB/s | GPU idle
+I ms/s". Split traffic counts each split as storing and reloading every
+attachment of the pass (size from the views: width x height x layers x
+samples x texel size). GPU idle is the part of the second no command buffer
+ran.
+
+0048's GPU busy added up each command buffer's GPU time, so overlapping ones
+counted twice, and a command buffer with a start time of 0 made it print
+200000000 ms/s. It is now the union of the command buffers' GPU time, and one
+reporting more than 2 s is left out.
+
+Only kk_cmd_buffer.c and kk_queue.c/h change, which 0049 leaves out of the
+shader-cache key, so the cache survives this build.
+Off with the [frame] line: MADEIRA_FRAME_LOG=0.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index daee6d4..1a1da72 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -12,7 +12,9 @@
+ #include "kk_descriptor_set_layout.h"
+ #include "kk_entrypoints.h"
+ #include "kk_format.h"
++#include "kk_image.h"
+ #include "kk_image_view.h"
++#include "kk_queue.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_command_buffer.h"
+@@ -26,6 +28,8 @@
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
+ 
++#include "util/u_math.h"
++
+ static void
+ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+                          struct kk_descriptor_state *desc)
+@@ -300,9 +304,39 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+       mtl_encoder_push_debug_group(encoder, label->pLabelName);
+ }
+ 
++/* Madeira 0051: bytes of every attachment of the current render pass, for the
++ * split traffic in the "[frame-gpu]" line (kk_queue.c). */
++static uint64_t
++kk_att_bytes(const struct kk_image_view *iview)
++{
++   if (!iview)
++      return 0;
++   const uint32_t w = u_minify(iview->vk.extent.width, iview->vk.base_mip_level);
++   const uint32_t h =
++      u_minify(iview->vk.extent.height, iview->vk.base_mip_level);
++   const uint32_t layers = MAX2(iview->vk.layer_count, 1u);
++   const uint32_t samples = MAX2((uint32_t)iview->vk.image->samples, 1u);
++   return (uint64_t)w * h * layers * samples *
++          vk_format_get_blocksize(iview->vk.format);
++}
++
++static uint64_t
++kk_render_attachment_bytes(struct kk_cmd_buffer *cmd)
++{
++   const struct kk_rendering_state *render = &cmd->state.gfx.render;
++   uint64_t bytes = 0;
++   for (uint32_t i = 0; i < render->color_att_count; i++)
++      bytes += kk_att_bytes(render->color_att[i].iview);
++   bytes += kk_att_bytes(render->depth_att.iview);
++   if (render->stencil_att.iview != render->depth_att.iview)
++      bytes += kk_att_bytes(render->stencil_att.iview);
++   return bytes;
++}
++
+ void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
++   madeira_frame_count_pass(MADEIRA_PASS_RENDER_START, 0); /* Madeira 0051 */
+    struct kk_graphics_state *state = &cmd->state.gfx;
+    uint32_t view_mask = state->render.view_mask;
+    assert(state->render_pass_descriptor);
+@@ -358,6 +392,8 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+ {
+    /* If we are inside render, we need to force a restart later */
+    if (cmd->metal.render) {
++      madeira_frame_count_pass(MADEIRA_PASS_SPLIT_COMPUTE, /* Madeira 0051 */
++                               kk_render_attachment_bytes(cmd));
+       kk_apply_attachment_store_ops(cmd, true);
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+@@ -365,6 +401,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (cmd->metal.compute == NULL) {
++      madeira_frame_count_pass(MADEIRA_PASS_COMPUTE_START, 0); /* Madeira 0051 */
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+@@ -528,6 +565,8 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+        */
+       if (cmd->state.gfx.render.samples > 1 ||
+           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
++         madeira_frame_count_pass(MADEIRA_PASS_SPLIT_BARRIER, /* Madeira 0051 */
++                                  kk_render_attachment_bytes(cmd));
+          kk_apply_attachment_store_ops(cmd, true);
+          cs_end(cmd);
+          cs_start_render(cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index d840b8b..41e2b83 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -52,9 +52,10 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
+ /* Madeira (kosmickrisp-ios-0048): one line a second while frames are presented,
+  * to tell a GPU-bound frame rate from a CPU-bound one:
+  * "[frame] F fps (avg A ms, worst W ms) | GPU busy G ms/s (P%), C commits |
+- * CPU U% of one core". GPU busy adds up each Metal command buffer's
+- * GPUEndTime - GPUStartTime (feedback handler), so overlapping work counts
+- * twice; CPU is the whole process (getrusage), translator included.
++ * CPU U% of one core". GPU busy is the union of the Metal command buffers'
++ * GPUStartTime..GPUEndTime (feedback handler; 0051: was their sum, so
++ * overlapping work counted twice); CPU is the whole process (getrusage),
++ * translator included.
+  * MADEIRA_FRAME_LOG=0 turns it off. */
+ #include <sys/resource.h>
+ #include "util/os_time.h"
+@@ -63,6 +64,28 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
+ static int64_t kk_frame_gpu_busy_ns;
+ static int32_t kk_frame_commits;
+ 
++/* Madeira 0051: "[frame-gpu]" once a second with the [frame] line: Metal
++ * render and compute encoders begun, how many render passes were split (by a
++ * pipeline barrier, or by compute work recorded inside a render pass), and
++ * the attachment memory those splits stored and loaded back (each split
++ * stores every attachment and the restarted pass loads it again; on Apple's
++ * tile GPUs that traffic is most of what a split costs). Also GPU idle: the
++ * part of the second no command buffer was running on the GPU. Turned off
++ * with the [frame] line (MADEIRA_FRAME_LOG=0). */
++static int32_t kk_frame_passes[4];
++static uint64_t kk_frame_split_bytes;
++
++void
++madeira_frame_count_pass(enum madeira_pass_event event,
++                         uint64_t attachment_bytes)
++{
++   if ((unsigned)event < 4)
++      p_atomic_inc(&kk_frame_passes[event]);
++   if (event == MADEIRA_PASS_SPLIT_BARRIER ||
++       event == MADEIRA_PASS_SPLIT_COMPUTE)
++      p_atomic_add(&kk_frame_split_bytes, 2 * attachment_bytes);
++}
++
+ static bool
+ kk_frame_log_on(void)
+ {
+@@ -121,6 +144,19 @@ madeira_frame_presented(void)
+               frames / secs, (double)span / 1e6 / frames, (double)worst_ns / 1e6,
+               (double)gpu / 1e6 / secs, (double)gpu / (double)span * 100.0,
+               commits, (double)(cpu_now - cpu_us) / 1e4 / secs);
++      const int32_t rp = p_atomic_xchg(&kk_frame_passes[MADEIRA_PASS_RENDER_START], 0);
++      const int32_t sb = p_atomic_xchg(&kk_frame_passes[MADEIRA_PASS_SPLIT_BARRIER], 0);
++      const int32_t sc = p_atomic_xchg(&kk_frame_passes[MADEIRA_PASS_SPLIT_COMPUTE], 0);
++      const int32_t ce = p_atomic_xchg(&kk_frame_passes[MADEIRA_PASS_COMPUTE_START], 0);
++      const uint64_t split_b = p_atomic_xchg(&kk_frame_split_bytes, 0);
++      const double per_frame = frames ? 1.0 / frames : 0.0;
++      fprintf(stderr,
++              "[frame-gpu] per frame: %.1f render passes (%.1f split by "
++              "barriers, %.1f by compute inside a pass), %.1f compute encoders, "
++              "%.1f commits; split traffic %.0f MB/s | GPU idle %.0f ms/s\n",
++              rp * per_frame, sb * per_frame, sc * per_frame, ce * per_frame,
++              commits * per_frame, (double)split_b / 1e6 / secs,
++              gpu < span ? (double)(span - gpu) / 1e6 / secs : 0.0);
+       window_ns = now;
+       cpu_us = cpu_now;
+       frames = 0;
+@@ -132,11 +168,26 @@ madeira_frame_presented(void)
+ static void
+ check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
+ {
+-   if (data->gpu_end > data->gpu_start) { /* Madeira 0048 */
+-      p_atomic_add(&kk_frame_gpu_busy_ns,
+-                   (int64_t)((data->gpu_end - data->gpu_start) * 1e9));
+-      p_atomic_inc(&kk_frame_commits);
++   /* Madeira 0048, 0051: GPU busy is the union of the command buffers' GPU
++    * time, so overlapping ones count once; a command buffer reporting more
++    * than 2 s (start time 0 or garbage: 0048 printed 200000000 ms/s) is
++    * left out. */
++   if (data->gpu_end > data->gpu_start &&
++       data->gpu_end - data->gpu_start < 2.0) {
++      static simple_mtx_t busy_lock = SIMPLE_MTX_INITIALIZER;
++      static double busy_until;
++      simple_mtx_lock(&busy_lock);
++      const double from =
++         data->gpu_start > busy_until ? data->gpu_start : busy_until;
++      if (data->gpu_end > from)
++         p_atomic_add(&kk_frame_gpu_busy_ns,
++                      (int64_t)((data->gpu_end - from) * 1e9));
++      if (data->gpu_end > busy_until)
++         busy_until = data->gpu_end;
++      simple_mtx_unlock(&busy_lock);
+    }
++   if (data->gpu_end > data->gpu_start)
++      p_atomic_inc(&kk_frame_commits);
+    static unsigned traced;
+    if (traced < 40 || data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
+       traced++;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index 3432fbc..6b59c85 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -48,6 +48,16 @@ void kk_queue_finish(struct kk_device *dev, struct kk_queue *queue);
+ /* Madeira 0048: frame timing; the Metal WSI calls it at each present. */
+ void madeira_frame_presented(void);
+ 
++/* Madeira 0051: encoder counts for the "[frame-gpu]" line. */
++enum madeira_pass_event {
++   MADEIRA_PASS_RENDER_START,   /* a Metal render encoder began */
++   MADEIRA_PASS_SPLIT_BARRIER,  /* a pipeline barrier split a render pass */
++   MADEIRA_PASS_SPLIT_COMPUTE,  /* compute work inside a render pass split it */
++   MADEIRA_PASS_COMPUTE_START,  /* a Metal compute encoder began */
++};
++void madeira_frame_count_pass(enum madeira_pass_event event,
++                              uint64_t attachment_bytes);
++
+ /* Madeira 0044 */
+ bool kk_sparse_dummy_tile_enabled(void);
+ void kk_sparse_buffer_created(struct kk_device *dev, mtl_buffer *buffer,

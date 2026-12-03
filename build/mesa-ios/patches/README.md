@@ -127,4 +127,8 @@ licence (MIT).
   buffer gets no Metal texture (null descriptor) instead of an error, so vkd3d-proton writes the rest of the
   D3D12 descriptor; logged as "[kk-sparse] typed view #N on a sparse buffer". Meant with
   `VKD3D_CONFIG=mutable_single_set`. `MADEIRA_KK_SPARSE_TYPED_VIEW=fail` restores the error.
+- `kosmickrisp-ios-0051-frame-gpu-breakdown.patch` (fork, PRAGMATA): "[frame-gpu]" after each [frame] line:
+  render passes, splits by barriers and by compute inside a pass, compute encoders and commits per frame,
+  the attachment traffic of splits, and GPU idle time. Fixes 0048's GPU busy (now the union of command
+  buffers' GPU time; one over 2 s is left out). Touches only files outside 0049's shader-cache key.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
