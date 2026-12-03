@@ -43,12 +43,12 @@ index 3786527..8b68393 100644
        fprintf(stderr,
                "[kk-mem] command allocators %d; resets %d gave back %lld MiB, "
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
-index 4ea161e..522ba2b 100644
+index 4ea161e..0991ffb 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
-@@ -11,6 +11,50 @@
- #include <stdio.h>
- #include <stdlib.h>
+@@ -19,6 +19,50 @@
+ 
+ #include "vk_common_entrypoints.h"
  
 +#include "util/simple_mtx.h"
 +#include "util/u_dynarray.h"
@@ -94,9 +94,9 @@ index 4ea161e..522ba2b 100644
 +   simple_mtx_unlock(&kk_live_allocators_lock);
 +}
 +
- #include "kk_device.h"
- #include "kk_entrypoints.h"
- #include "kk_physical_device.h"
+ static VkResult
+ kk_cmd_bo_create(struct kk_cmd_pool *pool, struct kk_cmd_bo **bo_out)
+ {
 @@ -100,8 +144,10 @@ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
  
     struct kk_device *dev = kk_cmd_pool_device(pool);
