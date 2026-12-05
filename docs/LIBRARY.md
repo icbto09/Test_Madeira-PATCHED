@@ -628,6 +628,7 @@ menu owns input, the game sees a connected pad at rest.
 | `MADEIRA_FRONTEND` | unset | `env.MADEIRA_FRONTEND = 0/1` picks the interface when nothing was chosen in the app |
 | `MADEIRA_FRONTEND_CONTROLLER` | on | no controller navigation |
 | `MADEIRA_ONE_SESSION_PER_RUN` | on | a second session is attempted anyway |
+| `MADEIRA_AUTO_CLOSE` | off | (fork; set `1` or `2`, not `0`) `1`: Play on a second game closes Madeira, which starts it when reopened; `2`: also closes Madeira after a game ends normally |
 | `MADEIRA_VCREDIST` | on | setup and Settings do not offer Microsoft's Visual C++ runtime |
 | `MADEIRA_VCREDIST_X86` | on | 32-bit programs keep Wine's own C++ runtime instead of the downloaded Microsoft x86 runtime |
 | `MADEIRA_EXIT_REPORT` | on | no message when a session ends by itself |

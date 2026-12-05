@@ -176,3 +176,19 @@ FEX patches.
   file; LocalDevVPN on. If the helper does not start inside LiveContainer, the error names these
   steps; the log has `[jit-helper] inside LiveContainer: ...`.
 - Test: `tests/host/check-jit-method.py`.
+
+## Close Madeira by itself between games (auto-close)
+- Why a restart is needed at all: iOS lets an app start no other process, so Wine runs inside
+  Madeira's own process (the Wine server as a thread, ntdll and every DLL, FEX's JIT pool, the
+  graphics stack). None of it starts twice in one app run: the Wine server keeps the first
+  session's objects and `init_registry` aborts on `\Registry`. Madeira therefore allows one game
+  per app run (`MADEIRA_ONE_SESSION_PER_RUN`, on) and asks for a restart.
+- `app/Madeira/Library.swift`, `AutoClose`: `env.MADEIRA_AUTO_CLOSE` in madeira.cfg (also in
+  Settings › All settings as "Close Madeira by itself between games"), off unless set.
+  `1`: Play on a second game keeps it (`NextLibraryGame`) and closes Madeira instead of showing
+  Restart Madeira; the next open starts it by itself. `2`: also closes Madeira after a game ends
+  with nothing to report (Quit game or a normal exit); a crash report, a JIT, Steam or memory
+  notice, or a help screen keeps it open. Both wait until Wine has stopped (40 s at most), so the
+  game can save. Log: `[auto-close]`.
+- Reopening is still by hand (or an iOS Shortcuts automation "When … is closed › Open …"; under
+  LiveContainer the app iOS sees is LiveContainer). Untested on a device.

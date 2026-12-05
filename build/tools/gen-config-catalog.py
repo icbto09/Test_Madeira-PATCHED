@@ -115,6 +115,14 @@ OVERLAY = {
                         "black window in a Dock session).",
                 "sources": ["build/ntdll-unix/process_ios.c"]},
     # The iOS audio driver (build/ntdll-unix/audio_null_ios.c): the two a player may need.
+    # (auto-close) app/Madeira/Library.swift, AutoClose. Fork-only.
+    "env.MADEIRA_AUTO_CLOSE": {"category": "App & front end", "title": "Close Madeira by itself between games",
+                "kind": "choice", "default": "",
+                "choices": [("", "Off (default)"), ("1", "When Play needs a restart"), ("2", "Also when a game ends")],
+                "note": "Madeira starts one game each time it is opened. 1: Play on a second game closes Madeira at once "
+                        "instead of showing Restart Madeira, and the game starts by itself when Madeira is opened again. "
+                        "2: Madeira also closes itself after a game ends normally, once the game has saved and closed; "
+                        "a crash report or other notice keeps it open. [auto-close] lines in the log."},
     "env.MADEIRA_AUDIO_LEAD_MS": {"category": "Audio", "title": "Sound buffer",
                 "kind": "choice", "default": "",
                 "choices": [("", "60 ms (default)"), ("100", "100 ms"), ("150", "150 ms"), ("200", "200 ms"),

@@ -1926,6 +1926,8 @@ final class LibraryModel: ObservableObject {
     /// Play was held because a session already ran in this app run: the Restart Madeira
     /// alert, naming the game that starts by itself once Madeira is open again.
     func holdForRestart(_ entry: LibraryEntry?) {
+        // (auto-close) env.MADEIRA_AUTO_CLOSE = 1 or 2: no alert; Madeira keeps the game and closes itself.
+        if let entry, AutoClose.mode != .off { AutoClose.closeForGame(entry); return }
         guard let entry else { restartNotice = Self.restartMessage; return }
         restartNotice = MadeiraConfig.flag("MADEIRA_SWIPE_AWAY")
             ? String(format: L("Swipe Madeira away in the app switcher, then open it again. %@ starts by itself."), entry.title)
@@ -2320,11 +2322,15 @@ final class LibraryModel: ObservableObject {
         }
     }
     private func finish() {
+        // (auto-close) the game ran and ended with nothing to report: Madeira may close itself.
+        var endedQuietly = false
         if let note = RespawnGuard.finish(activeEntry) { error = note }   // respawn-guard
         else if sawProcess, let next = steamRunRequest() { restartNotice = next }
         else if let title = poolAutoTitle { error = JITPoolAuto.message(title) }
         else if sawProcess, let hint = steamNeededHint() { steamNeeded = hint }
         else if sawProcess, let report = exitReport() { if !getHelpInstead(report, entry: activeEntry) { error = report } }
+        else if sawProcess { endedQuietly = true }
+        let endedTitle = activeEntry?.title
         poolAutoTitle = nil; poolRestartNote = nil; poolRestartHeadline = nil; poolRestartEntry = nil
         timer?.invalidate(); timer = nil
         if MadeiraConfig.flag("MADEIRA_PAD_OUTPUT_END") { madeira_pad_output_session_end() }   // ml2108: a crashed game leaves the pad rumbling
@@ -2357,6 +2363,88 @@ final class LibraryModel: ObservableObject {
         if Thread.isMainThread { MainActor.assumeIsolated { LogTrail.backInLibrary() } }
         else { DispatchQueue.main.async { MainActor.assumeIsolated { LogTrail.backInLibrary() } } }
         LogSummary.writeLater(from: LogStore.shared.logURL, source: "madeira-log.txt (this session)")
+        if endedQuietly { AutoClose.gameEnded(endedTitle) }   // (auto-close)
+    }
+    /// (auto-close) An alert or help screen is waiting for the player, so Madeira must not close under it.
+    var alertPending: Bool {
+        error != nil || restartNotice != nil || steamNeeded != nil || jitNotice != nil || cloudNotice != nil
+            || poolRestartNote != nil || current != nil
+    }
+}
+
+/// (auto-close) Wine runs inside Madeira's own process (iOS lets an app start no other process), so the
+/// Wine server, ntdll, every loaded DLL, FEX's JIT pool and the graphics stack start once per app run, and a
+/// second game needs Madeira opened again (LibraryModel.sessionsThisRun, MADEIRA_ONE_SESSION_PER_RUN). This
+/// takes the manual close out of that. env.MADEIRA_AUTO_CLOSE in madeira.cfg, off unless set:
+///   1 (or "play"): Play on a game after one already ran in this app run closes Madeira by itself, with the
+///                  game kept (NextLibraryGame), instead of the Restart Madeira alert. Opening Madeira again
+///                  starts that game by itself, as the alert's Close Madeira did.
+///   2 (or "game"): as 1, and Madeira also closes itself when a game ends with nothing to report (Quit game,
+///                  or the game exiting normally), so it opens ready for any game. A crash report, a JIT,
+///                  Steam or memory notice, or a help screen keeps Madeira open, as before.
+/// Either way Madeira waits until Wine has stopped (the game has saved and closed), `waitLimit` seconds at
+/// most. Log lines: [auto-close]. Fork-only (icbto09/Test_Madeira-PATCHED).
+enum AutoClose {
+    enum Mode { case off, play, game }
+    static var mode: Mode {
+        guard let raw = MadeiraConfig.get("env.MADEIRA_AUTO_CLOSE")?.trimmingCharacters(in: .whitespaces).lowercased()
+                ?? getenv("MADEIRA_AUTO_CLOSE").map({ String(cString: $0).lowercased() }) else { return .off }
+        switch raw {
+        case "1", "play", "on", "yes", "true": return .play
+        case "2", "game", "end", "always": return .game
+        default: return .off
+        }
+    }
+    /// Longest wait for Wine to stop before closing anyway (Quit game force-closes at 30 s).
+    static let waitLimit: TimeInterval = 40
+    private static var closing = false
+
+    /// Play on `entry` was held by the one-session rule: keep it for the next app run and close.
+    static func closeForGame(_ entry: LibraryEntry) {
+        NextLibraryGame.set(entry.id)
+        LogStore.shared.log("[auto-close] Play on \(entry.title): a game already ran in this app run; closing Madeira, and the next open starts it")
+        closeWhenWineStops(reason: "Play on \(entry.title)", cancelOnAlert: false)
+    }
+
+    /// A game ended with nothing to report (LibraryModel.finish).
+    static func gameEnded(_ title: String?) {
+        guard mode == .game else { return }
+        LogStore.shared.log("[auto-close] \(title ?? "the game") ended; Madeira closes once Wine has stopped")
+        closeWhenWineStops(reason: "\(title ?? "the game") ended", cancelOnAlert: true)
+    }
+
+    /// Polls every half second; exits once neither the Windows program nor the Wine server runs, or after
+    /// `waitLimit`. With `cancelOnAlert`, an alert that comes up meanwhile keeps Madeira open.
+    private static func closeWhenWineStops(reason: String, cancelOnAlert: Bool) {
+        // finish() can run off the main thread; the timer needs the main run loop.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { AutoClose.closeWhenWineStops(reason: reason, cancelOnAlert: cancelOnAlert) }
+            return
+        }
+        guard !closing else { return }
+        closing = true
+        let started = Date()
+        let tick: () -> Bool = {
+            MainActor.assumeIsolated { () -> Bool in
+                if cancelOnAlert, LibraryModel.shared.alertPending {
+                    AutoClose.closing = false
+                    LogStore.shared.log("[auto-close] an alert is up; Madeira stays open")
+                    return true
+                }
+                let stopped = wine_process_is_running() == 0 && wineserver_is_running() == 0
+                let late = Date().timeIntervalSince(started) >= AutoClose.waitLimit
+                guard stopped || late else { return false }
+                LogStore.shared.log("[auto-close] closing Madeira (\(reason); \(stopped ? "Wine stopped" : "Wine still running after \(Int(AutoClose.waitLimit)) s"))")
+                // A moment for the log line and UserDefaults to reach the disk.
+                _ = UserDefaults.standard.synchronize()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
+                return true
+            }
+        }
+        // The first check waits half a second: finish()'s callers set their alerts right after it returns.
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { timer in
+            if tick() { timer.invalidate() }
+        }
     }
 }
 
