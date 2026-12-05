@@ -1,0 +1,192 @@
+KosmicKrisp: "[kk-split]" names the work that splits render passes
+
+Madeira, 2026-12-04. MIT, like Mesa.
+
+0051 showed PRAGMATA (181.84) splitting 140-260 render passes per frame by
+compute work recorded inside them, storing and reloading attachments at
+40-66 GB/s, with the GPU 60-98% busy at 22-45 fps. KosmicKrisp runs compute
+before a draw for indirect-count draws (predicates), index-buffer unrolling
+(restart, robustness, flat shading, triangle fans, 8-bit indices), adjacency,
+geometry shaders and tessellation; which of them PRAGMATA hits decides the fix.
+
+kk_dispatch_precomp now names the internal kernel it runs (a thread-local
+read by cs_get_compute when it splits a pass); other compute inside a pass is
+told apart by the shaders bound for the draw. Every 10 s, from the frame
+logger:
+"[kk-split] last 10 s: kernel #I (args A B, grid G, MSL mentions: <words>)
+split S of its D dispatches; ... | render passes split by draws with a
+geometry shader N, tessellation N, other compute N (kernels N)".
+The words are those of a fixed list found in the kernel's MSL (predicate,
+unroll, restart, ...), since the generated header has no kernel names.
+
+Only kk_cmd_buffer.c and kk_queue.c/h change, outside 0049's shader-cache
+key. Off with the [frame] line: MADEIRA_FRAME_LOG=0.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 1a1da72..f6f826a 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -28,8 +28,11 @@
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
+ 
++#include "util/macros.h"
+ #include "util/u_math.h"
+ 
++#include <string.h>
++
+ static void
+ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+                          struct kk_descriptor_state *desc)
+@@ -387,11 +390,105 @@ cs_get_render(struct kk_cmd_buffer *cmd)
+    return cmd->metal.render;
+ }
+ 
++/* Madeira 0052: what splits render passes. kk_dispatch_precomp names the
++ * internal kernel it is about to run (thread-local, as command buffers are
++ * recorded on several threads); any other compute work inside a pass is told
++ * apart by the shaders bound for the draw (a geometry shader or tessellation
++ * runs as compute before it). madeira_split_report() prints, every 10 s:
++ * "[kk-split] last 10 s: kernel #I (args A B, grid G, MSL mentions: ...)
++ * split S of its D dispatches; ... | draws with a geometry shader N,
++ * tessellation N, other compute N". */
++struct madeira_split_kernel {
++   uint32_t splits, dispatches, data_size, grid_x;
++   bool indirect;
++};
++static struct madeira_split_kernel madeira_split_kernels[LIBKK_NUM_PROGRAMS];
++static uint32_t madeira_split_gs, madeira_split_tess, madeira_split_other;
++static _Thread_local int madeira_precomp_idx = -1;
++
++static void
++madeira_count_split(struct kk_cmd_buffer *cmd)
++{
++   if (madeira_precomp_idx >= 0)
++      p_atomic_inc(&madeira_split_kernels[madeira_precomp_idx].splits);
++   else if (cmd->state.shaders[MESA_SHADER_GEOMETRY])
++      p_atomic_inc(&madeira_split_gs);
++   else if (cmd->state.shaders[MESA_SHADER_TESS_EVAL])
++      p_atomic_inc(&madeira_split_tess);
++   else
++      p_atomic_inc(&madeira_split_other);
++}
++
++/* Words in a kernel's MSL that tell which libkk kernel it is. */
++static void
++madeira_kernel_words(unsigned idx, char *out, size_t out_size)
++{
++   static const char *const words[] = {
++      "predicate", "draw_id", "unroll", "adjacency", "restart", "flatshade",
++      "tess", "patch", "geometry", "prim", "index", "heap", "query",
++      "timestamp", "write", "copy", "count",
++   };
++   const char *msl = (const char *)libkk_AppleSilicon[idx] +
++                     sizeof(struct kk_precompiled_info);
++   size_t used = 0;
++   out[0] = '\0';
++   for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
++      if (!strstr(msl, words[i]))
++         continue;
++      int n = snprintf(out + used, out_size - used, "%s%s", used ? " " : "",
++                       words[i]);
++      if (n < 0 || (size_t)n >= out_size - used)
++         break;
++      used += n;
++   }
++}
++
++void
++madeira_split_report(void)
++{
++   char line[2048];
++   size_t used = 0;
++   uint32_t kernel_splits = 0;
++   for (unsigned i = 0; i < LIBKK_NUM_PROGRAMS; i++) {
++      struct madeira_split_kernel *k = &madeira_split_kernels[i];
++      const uint32_t splits = p_atomic_xchg(&k->splits, 0);
++      const uint32_t dispatches = p_atomic_xchg(&k->dispatches, 0);
++      if (!dispatches && !splits)
++         continue;
++      kernel_splits += splits;
++      char words[160];
++      madeira_kernel_words(i, words, sizeof(words));
++      char grid[32];
++      if (k->indirect)
++         snprintf(grid, sizeof(grid), "indirect");
++      else
++         snprintf(grid, sizeof(grid), "%u", k->grid_x);
++      int n = snprintf(line + used, sizeof(line) - used,
++                       "%skernel #%u (args %u B, grid %s, MSL mentions: %s) "
++                       "split %u of its %u dispatches",
++                       used ? "; " : "", i, k->data_size, grid, words, splits,
++                       dispatches);
++      if (n < 0 || (size_t)n >= sizeof(line) - used)
++         break;
++      used += n;
++   }
++   const uint32_t gs = p_atomic_xchg(&madeira_split_gs, 0);
++   const uint32_t tess = p_atomic_xchg(&madeira_split_tess, 0);
++   const uint32_t other = p_atomic_xchg(&madeira_split_other, 0);
++   if (!used && !gs && !tess && !other)
++      return;
++   fprintf(stderr,
++           "[kk-split] last 10 s: %s | render passes split by draws with a "
++           "geometry shader %u, tessellation %u, other compute %u (kernels %u)\n",
++           used ? line : "no internal kernels", gs, tess, other, kernel_splits);
++}
++
+ mtl_compute_encoder *
+ cs_get_compute(struct kk_cmd_buffer *cmd)
+ {
+    /* If we are inside render, we need to force a restart later */
+    if (cmd->metal.render) {
++      madeira_count_split(cmd); /* Madeira 0052 */
+       madeira_frame_count_pass(MADEIRA_PASS_SPLIT_COMPUTE, /* Madeira 0051 */
+                                kk_render_attachment_bytes(cmd));
+       kk_apply_attachment_store_ops(cmd, true);
+@@ -903,7 +1000,16 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
+ 
++   /* Madeira 0052: name the kernel for a split cs_get_compute makes. */
++   struct madeira_split_kernel *mk = &madeira_split_kernels[idx];
++   p_atomic_inc(&mk->dispatches);
++   mk->data_size = (uint32_t)data_size;
++   mk->indirect = grid.mode != KK_GRID_DIRECT;
++   if (grid.mode == KK_GRID_DIRECT)
++      mk->grid_x = (uint32_t)grid.size.x;
++   madeira_precomp_idx = idx;
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
++   madeira_precomp_idx = -1;
+    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                     MTL_STAGE_DISPATCH);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 41e2b83..c1fe469 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -157,6 +157,9 @@ madeira_frame_presented(void)
+               rp * per_frame, sb * per_frame, sc * per_frame, ce * per_frame,
+               commits * per_frame, (double)split_b / 1e6 / secs,
+               gpu < span ? (double)(span - gpu) / 1e6 / secs : 0.0);
++      static unsigned windows; /* Madeira 0052 */
++      if (++windows % 10 == 0)
++         madeira_split_report();
+       window_ns = now;
+       cpu_us = cpu_now;
+       frames = 0;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index 6b59c85..ab1ca7c 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -58,6 +58,10 @@ enum madeira_pass_event {
+ void madeira_frame_count_pass(enum madeira_pass_event event,
+                               uint64_t attachment_bytes);
+ 
++/* Madeira 0052: "[kk-split]" every 10 s, which work split render passes
++ * (kk_cmd_buffer.c); the frame logger calls it. */
++void madeira_split_report(void);
++
+ /* Madeira 0044 */
+ bool kk_sparse_dummy_tile_enabled(void);
+ void kk_sparse_buffer_created(struct kk_device *dev, mtl_buffer *buffer,

@@ -131,4 +131,7 @@ licence (MIT).
   render passes, splits by barriers and by compute inside a pass, compute encoders and commits per frame,
   the attachment traffic of splits, and GPU idle time. Fixes 0048's GPU busy (now the union of command
   buffers' GPU time; one over 2 s is left out). Touches only files outside 0049's shader-cache key.
+- `kosmickrisp-ios-0052-split-attribution.patch` (fork, PRAGMATA): "[kk-split]" every 10 s names what split
+  render passes: each internal libkk kernel (args size, grid, words found in its MSL) with its splits and
+  dispatches, and draws with a geometry shader or tessellation. Runtime files only, like 0051.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
