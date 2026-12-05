@@ -1,0 +1,478 @@
+KosmicKrisp: run indirect-draw predicate kernels before the render pass
+
+Madeira, 2026-12-04. MIT, like Mesa.
+
+0052 named the work splitting PRAGMATA's render passes: one kernel, 32-byte
+arguments, one thread, 5000-7000 dispatches a second, every one of them
+inside a render pass, and nothing else (no geometry shaders, no tessellation).
+That is libkk_predicate_indirect_gt_draw_id: vkCmdDrawIndexedIndirectCount
+from vkd3d-proton's ExecuteIndirect with a count buffer, one draw each, about
+250 per frame. Each one stored and reloaded every attachment, 40-66 GB/s.
+
+What a predicate kernel reads (indirect arguments, count or predicate
+buffer) cannot change inside a render pass, so it can run before the pass.
+The first predicated draw in a render encoder now ends the encoder once, ends
+the Metal command buffer there, and starts a side command buffer with a
+compute encoder for this and every later predicate kernel of that render
+encoder, plus a new main command buffer where the pass continues. kk_queue.c
+commits them in order [main before the split, side, main after], each encoder
+ending with a barrier on what follows. The side encoder closes when the render
+encoder it serves ends or another encoder starts on the main command buffer.
+
+Only KERNEL(32) kernels with 32-byte arguments (the three predicate kernels)
+from a draw (pre_gfx) of a primary command buffer move. The side state is kept
+in a table keyed by command buffer, and only kk_cmd_buffer.c and kk_queue.c/h
+change, so 0049's shader-cache key is unchanged.
+
+[kk-split] adds "predicate kernels run before their pass N, from M side
+command buffers". MADEIRA_KK_HOIST_PREDICATES=0 restores a split per draw.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index f6f826a..43aeb58 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -28,7 +28,9 @@
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
+ 
++#include "util/hash_table.h"
+ #include "util/macros.h"
++#include "util/simple_mtx.h"
+ #include "util/u_math.h"
+ 
+ #include <string.h>
+@@ -66,6 +68,222 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    util_dynarray_clear(&cmd->ts_stage_map);
+ }
+ 
++/* Madeira 0053: indirect-draw predicates without splitting render passes.
++ *
++ * KosmicKrisp applies a draw's predicate (vkCmdDraw*IndirectCount's count, or
++ * conditional rendering) with a small compute kernel that copies the indirect
++ * arguments and zeroes the disabled draws. Recorded inside a render pass, the
++ * kernel ended the pass: every attachment was stored and loaded back for the
++ * next draw. PRAGMATA issues ~250 such draws per frame (ExecuteIndirect with a
++ * count buffer, one draw each) and spent 40-66 GB/s on that traffic.
++ *
++ * What those kernels read (the indirect arguments, the count and predicate
++ * buffers) cannot change inside a render pass: Vulkan has no barrier there
++ * that would make a write visible to an indirect read. So they can run before
++ * the pass instead. The first predicated draw in a render encoder now ends it
++ * once (one split, as before), ends the Metal command buffer there and starts
++ * two: a side one holding a compute encoder for this and every later predicate
++ * kernel of the pass, and a new main one where the pass continues. At submit
++ * the command buffers go to the queue in order: [main up to the split, side,
++ * main after the split] (kk_queue.c), and each encoder ends with a barrier on
++ * everything after it, so the side work runs after what came before the pass
++ * and before the pass's draws. The side encoder is closed when the render
++ * encoder it serves ends, or when any other encoder starts on the main command
++ * buffer (work there could write what a later predicate reads).
++ *
++ * Only the predicate kernels move (KERNEL(32), 32-byte arguments); the others
++ * read state the main command buffer sets up. Primary command buffers only.
++ * MADEIRA_KK_HOIST_PREDICATES=0 restores the split per draw. Counted in the
++ * [kk-split] line. The state lives in a table keyed by command buffer, so
++ * kk_cmd_buffer.h (and with it the shader-cache key) stays as it was. */
++static uint64_t kk_render_attachment_bytes(struct kk_cmd_buffer *cmd);
++static void kk_encoder_update_debug(struct kk_cmd_buffer *cmd,
++                                    mtl_command_encoder *encoder);
++
++struct madeira_side {
++   struct util_dynarray chain; /* mtl_command_buffer *, in commit order */
++   mtl_command_buffer *pre_cb;
++   mtl_compute_encoder *pre_enc;
++   bool render_started; /* the main render encoder pre_enc serves has begun */
++   mtl_command_allocator *alloc; /* side allocator, back to the pool at end */
++   mtl_command_allocator *alloc_ref; /* held until the commit or a reset */
++};
++
++static simple_mtx_t madeira_side_lock = SIMPLE_MTX_INITIALIZER;
++static struct hash_table *madeira_sides;
++static uint32_t madeira_hoisted, madeira_side_cbs;
++
++static bool
++madeira_hoist_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("MADEIRA_KK_HOIST_PREDICATES");
++      on = !(e && e[0] == '0');
++      fprintf(stderr, "[kk-split] predicate kernels inside render passes %s\n",
++              on ? "run before the pass from a side command buffer "
++                   "(MADEIRA_KK_HOIST_PREDICATES=0 splits the pass instead)"
++                 : "split the pass (MADEIRA_KK_HOIST_PREDICATES=0)");
++   }
++   return on;
++}
++
++static struct madeira_side *
++madeira_side_find(struct kk_cmd_buffer *cmd, bool create)
++{
++   struct madeira_side *side = NULL;
++   simple_mtx_lock(&madeira_side_lock);
++   if (madeira_sides == NULL && create)
++      madeira_sides = _mesa_pointer_hash_table_create(NULL);
++   if (madeira_sides != NULL) {
++      struct hash_entry *e = _mesa_hash_table_search(madeira_sides, cmd);
++      if (e != NULL) {
++         side = e->data;
++      } else if (create) {
++         side = calloc(1, sizeof(*side));
++         if (side != NULL) {
++            side->chain = UTIL_DYNARRAY_INIT;
++            _mesa_hash_table_insert(madeira_sides, cmd, side);
++         }
++      }
++   }
++   simple_mtx_unlock(&madeira_side_lock);
++   return side;
++}
++
++static void
++madeira_side_close(struct madeira_side *side)
++{
++   if (side == NULL || side->pre_enc == NULL)
++      return;
++   mtl_barrier_after_stages(side->pre_enc, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   mtl_end_encoding(side->pre_enc);
++   mtl_release(side->pre_enc);
++   side->pre_enc = NULL;
++   mtl_end_command_buffer(side->pre_cb);
++   side->pre_cb = NULL;
++   side->render_started = false;
++}
++
++/* Another encoder is about to start on the main command buffer. */
++static void
++madeira_side_close_for(struct kk_cmd_buffer *cmd)
++{
++   struct madeira_side *side = madeira_side_find(cmd, false);
++   if (side != NULL)
++      madeira_side_close(side);
++}
++
++static bool
++madeira_side_open(struct kk_cmd_buffer *cmd)
++{
++   struct madeira_side *side = madeira_side_find(cmd, false);
++   return side != NULL && side->pre_enc != NULL;
++}
++
++static mtl_compute_encoder *
++madeira_side_encoder(struct kk_cmd_buffer *cmd)
++{
++   struct madeira_side *side = madeira_side_find(cmd, true);
++   if (side == NULL)
++      return NULL;
++   if (side->pre_enc != NULL)
++      return side->pre_enc;
++
++   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++   if (side->alloc == NULL) {
++      side->alloc = kk_cmd_pool_get_allocator(pool);
++      if (side->alloc == NULL)
++         return NULL;
++      side->alloc_ref = side->alloc;
++      kk_cmd_pool_allocator_ref(side->alloc_ref);
++   }
++   mtl_command_buffer *pre = kk_cmd_pool_get_cmd_buf(pool);
++   if (pre == NULL)
++      return NULL;
++   mtl_command_buffer *main2 = kk_cmd_pool_get_cmd_buf(pool);
++   if (main2 == NULL) {
++      kk_cmd_pool_return_cmd_buf(pool, pre);
++      return NULL;
++   }
++
++   /* End the render pass here, once (the attachments are stored and the next
++    * draw loads them), and the main command buffer with it. */
++   if (cmd->metal.render) {
++      madeira_frame_count_pass(MADEIRA_PASS_SPLIT_COMPUTE,
++                               kk_render_attachment_bytes(cmd));
++      kk_apply_attachment_store_ops(cmd, true);
++      cs_end(cmd);
++      kk_cmd_buffer_dirty_all_gfx(cmd);
++      cmd->state.gfx.need_to_start_render_pass = true;
++   }
++   cs_end(cmd); /* the post-render writes may have opened a compute encoder */
++   mtl_end_command_buffer(cmd->metal.cmd_buf);
++   util_dynarray_append(&side->chain, cmd->metal.cmd_buf);
++
++   mtl_begin_command_buffer(pre, side->alloc);
++   util_dynarray_append(&side->chain, pre);
++   side->pre_cb = pre;
++   side->pre_enc = mtl_new_compute_command_encoder(pre);
++   mtl_compute_set_argument_table(side->pre_enc, cmd->argument_table);
++   kk_encoder_update_debug(cmd, side->pre_enc);
++   side->render_started = false;
++   p_atomic_inc(&madeira_side_cbs);
++
++   cmd->metal.cmd_buf = main2;
++   if (cmd->vk.base.object_name)
++      mtl_command_buffer_set_label(main2, cmd->vk.base.object_name);
++   mtl_begin_command_buffer(main2, cmd->metal.allocator);
++   return side->pre_enc;
++}
++
++/* The command buffers to commit before cmd->metal.cmd_buf, in order; the
++ * side allocator's hold moves to the caller (kk_queue_commit). */
++uint32_t
++madeira_side_commit_chain(struct kk_cmd_buffer *cmd,
++                          mtl_command_buffer ***chain,
++                          mtl_command_allocator **alloc_ref)
++{
++   struct madeira_side *side = madeira_side_find(cmd, false);
++   *chain = NULL;
++   *alloc_ref = NULL;
++   if (side == NULL)
++      return 0;
++   madeira_side_close(side);
++   *alloc_ref = side->alloc_ref;
++   side->alloc_ref = NULL;
++   *chain = util_dynarray_begin(&side->chain);
++   return util_dynarray_num_elements(&side->chain, mtl_command_buffer *);
++}
++
++/* Reset or destroy: the chain's work is done or was never committed. */
++static void
++madeira_side_release(struct kk_cmd_buffer *cmd)
++{
++   simple_mtx_lock(&madeira_side_lock);
++   struct madeira_side *side = NULL;
++   if (madeira_sides != NULL) {
++      struct hash_entry *e = _mesa_hash_table_search(madeira_sides, cmd);
++      if (e != NULL) {
++         side = e->data;
++         _mesa_hash_table_remove(madeira_sides, e);
++      }
++   }
++   simple_mtx_unlock(&madeira_side_lock);
++   if (side == NULL)
++      return;
++
++   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++   madeira_side_close(side);
++   util_dynarray_foreach(&side->chain, mtl_command_buffer *, cb)
++      kk_cmd_pool_return_cmd_buf(pool, *cb);
++   util_dynarray_fini(&side->chain);
++   if (side->alloc != NULL)
++      kk_cmd_pool_return_allocator(pool, side->alloc);
++   kk_cmd_pool_allocator_unref(side->alloc_ref);
++   free(side);
++}
++
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+ static void
+ end_recording(struct kk_cmd_buffer *cmd)
+@@ -74,6 +292,16 @@ end_recording(struct kk_cmd_buffer *cmd)
+       return;
+ 
+    cs_end(cmd);
++   /* Madeira 0053: close the side command buffer and give its allocator back
++    * to the pool, as for the main one below (the hold stays until commit). */
++   struct madeira_side *side = madeira_side_find(cmd, false);
++   if (side != NULL) {
++      madeira_side_close(side);
++      if (side->alloc != NULL) {
++         kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), side->alloc);
++         side->alloc = NULL;
++      }
++   }
+    mtl_end_command_buffer(cmd->metal.cmd_buf);
+    /* Madeira 0043: the work encoded in the allocator has not run yet; keep it
+     * with this command buffer until Vulkan says the work is done (see
+@@ -122,6 +350,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
++   madeira_side_release(cmd);                /* Madeira 0053 */
+    kk_cmd_buffer_reset_allocator(cmd, true); /* Madeira 0043 */
+    kk_cmd_buffer_drop_allocator_ref(cmd);    /* Madeira 0047 */
+    if (cmd->metal.cmd_buf)
+@@ -206,6 +435,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ 
+    /* Ensure closed command buffer so we can start it again */
+    end_recording(cmd);
++   madeira_side_release(cmd);                 /* Madeira 0053 */
+    kk_cmd_buffer_reset_allocator(cmd, false); /* Madeira 0043 */
+    kk_cmd_buffer_drop_allocator_ref(cmd);     /* Madeira 0047 */
+    kk_cmd_release_resources(dev, cmd);
+@@ -349,6 +579,11 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
++   { /* Madeira 0053: the side encoder now serves this render encoder. */
++      struct madeira_side *side = madeira_side_find(cmd, false);
++      if (side != NULL && side->pre_enc != NULL)
++         side->render_started = true;
++   }
+ 
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+    /* Starting a new render pass means we already flushed and no barrier is
+@@ -472,15 +707,20 @@ madeira_split_report(void)
+          break;
+       used += n;
+    }
++   const uint32_t hoisted = p_atomic_xchg(&madeira_hoisted, 0);
++   const uint32_t side_cbs = p_atomic_xchg(&madeira_side_cbs, 0);
+    const uint32_t gs = p_atomic_xchg(&madeira_split_gs, 0);
+    const uint32_t tess = p_atomic_xchg(&madeira_split_tess, 0);
+    const uint32_t other = p_atomic_xchg(&madeira_split_other, 0);
+-   if (!used && !gs && !tess && !other)
++   if (!used && !gs && !tess && !other && !hoisted)
+       return;
+    fprintf(stderr,
+            "[kk-split] last 10 s: %s | render passes split by draws with a "
+-           "geometry shader %u, tessellation %u, other compute %u (kernels %u)\n",
+-           used ? line : "no internal kernels", gs, tess, other, kernel_splits);
++           "geometry shader %u, tessellation %u, other compute %u (kernels %u) "
++           "| predicate kernels run before their pass %u, from %u side command "
++           "buffers (0053)\n",
++           used ? line : "no internal kernels", gs, tess, other, kernel_splits,
++           hoisted, side_cbs);
+ }
+ 
+ mtl_compute_encoder *
+@@ -498,6 +738,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (cmd->metal.compute == NULL) {
++      madeira_side_close_for(cmd); /* Madeira 0053 */
+       madeira_frame_count_pass(MADEIRA_PASS_COMPUTE_START, 0); /* Madeira 0051 */
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+@@ -561,6 +802,11 @@ cs_end(struct kk_cmd_buffer *cmd)
+ 
+    /* Render first as it may open a compute encoder for post render writes. */
+    if (cmd->metal.render) {
++      { /* Madeira 0053: the render encoder the side encoder served ends. */
++         struct madeira_side *side = madeira_side_find(cmd, false);
++         if (side != NULL && side->render_started)
++            madeira_side_close(side);
++      }
+       end_encoder(cmd, cmd->metal.render);
+       cmd->metal.render = NULL;
+ 
+@@ -1007,9 +1253,23 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
+    mk->indirect = grid.mode != KK_GRID_DIRECT;
+    if (grid.mode == KK_GRID_DIRECT)
+       mk->grid_x = (uint32_t)grid.size.x;
+-   madeira_precomp_idx = idx;
+-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
+-   madeira_precomp_idx = -1;
++   /* Madeira 0053: a predicate kernel inside a render pass goes to the side
++    * command buffer that runs before the pass. */
++   mtl_compute_encoder *encoder = NULL;
++   if (pre_gfx && data_size == 32 && prog->info.workgroup_size[0] == 32 &&
++       prog->info.workgroup_size[1] == 1 && prog->info.workgroup_size[2] == 1 &&
++       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++       (cmd->metal.render || madeira_side_open(cmd)) &&
++       madeira_hoist_enabled()) {
++      encoder = madeira_side_encoder(cmd);
++      if (encoder != NULL)
++         p_atomic_inc(&madeira_hoisted);
++   }
++   if (encoder == NULL) {
++      madeira_precomp_idx = idx;
++      encoder = cs_get_compute(cmd);
++      madeira_precomp_idx = -1;
++   }
+    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                     MTL_STAGE_DISPATCH);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index c1fe469..3dba4a1 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -251,6 +251,7 @@ struct kk_commit_allocator_hold {
+    mtl_feedback_handler_callback callback;
+    void *user_data;
+    mtl_command_allocator *allocator;
++   mtl_command_allocator *side_allocator; /* Madeira 0053 */
+ };
+ 
+ static void
+@@ -260,6 +261,7 @@ kk_commit_allocator_hold_done(struct mtl_feedback_data *data)
+    data->user_data = hold->user_data;
+    hold->callback(data);
+    kk_cmd_pool_allocator_unref(hold->allocator);
++   kk_cmd_pool_allocator_unref(hold->side_allocator);
+    free(hold);
+ }
+ 
+@@ -269,23 +271,53 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+ {
+    assert(kk_cmd_buffer_has_work(cmd));
+ 
++   /* Madeira 0053: command buffers recorded before this one (a side one
++    * holding predicate kernels that run before a render pass) go first. */
++   mtl_command_buffer **chain = NULL;
++   mtl_command_allocator *side_ref = NULL;
++   const uint32_t chain_count =
++      madeira_side_commit_chain(cmd, &chain, &side_ref);
++
+    mtl_commit_options *options = mtl_new_commit_options();
+    struct kk_commit_allocator_hold *hold = NULL;
+-   if (cmd->metal.ref_allocator != NULL)
++   if (cmd->metal.ref_allocator != NULL || side_ref != NULL)
+       hold = malloc(sizeof(*hold));
+    if (hold != NULL) {
+       hold->callback = callback;
+       hold->user_data = user_data;
+       hold->allocator = cmd->metal.ref_allocator;
++      hold->side_allocator = side_ref;
+       cmd->metal.ref_allocator = NULL;
+       mtl_commit_options_add_feedback_handler(options,
+                                               kk_commit_allocator_hold_done, hold);
+    } else {
++      kk_cmd_pool_allocator_unref(side_ref);
+       mtl_commit_options_add_feedback_handler(options, callback, user_data);
+    }
+ 
+-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
+-                            options);
++   if (chain_count == 0) {
++      mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
++                               options);
++   } else {
++      mtl_command_buffer **all =
++         malloc((chain_count + 1) * sizeof(mtl_command_buffer *));
++      if (all != NULL) {
++         memcpy(all, chain, chain_count * sizeof(mtl_command_buffer *));
++         all[chain_count] = cmd->metal.cmd_buf;
++         mtl_command_queue_commit(queue->mtl_handle, all, chain_count + 1,
++                                  options);
++         free(all);
++      } else {
++         /* No memory for the array: commit one by one, in order, with the
++          * feedback handler on the last. */
++         mtl_commit_options *plain = mtl_new_commit_options();
++         for (uint32_t i = 0; i < chain_count; i++)
++            mtl_command_queue_commit(queue->mtl_handle, &chain[i], 1u, plain);
++         mtl_release(plain);
++         mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
++                                  options);
++      }
++   }
+    mtl_release(options);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index ab1ca7c..4170b72 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -62,6 +62,14 @@ void madeira_frame_count_pass(enum madeira_pass_event event,
+  * (kk_cmd_buffer.c); the frame logger calls it. */
+ void madeira_split_report(void);
+ 
++/* Madeira 0053: Metal command buffers recorded for cmd before its current one
++ * (kk_cmd_buffer.c), to commit ahead of it in this order; the side allocator's
++ * hold moves to the caller. */
++struct kk_cmd_buffer;
++uint32_t madeira_side_commit_chain(struct kk_cmd_buffer *cmd,
++                                   mtl_command_buffer ***chain,
++                                   mtl_command_allocator **alloc_ref);
++
+ /* Madeira 0044 */
+ bool kk_sparse_dummy_tile_enabled(void);
+ void kk_sparse_buffer_created(struct kk_device *dev, mtl_buffer *buffer,

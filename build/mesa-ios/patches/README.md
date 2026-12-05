@@ -134,4 +134,9 @@ licence (MIT).
 - `kosmickrisp-ios-0052-split-attribution.patch` (fork, PRAGMATA): "[kk-split]" every 10 s names what split
   render passes: each internal libkk kernel (args size, grid, words found in its MSL) with its splits and
   dispatches, and draws with a geometry shader or tessellation. Runtime files only, like 0051.
+- `kosmickrisp-ios-0053-hoist-draw-predicates.patch` (fork, PRAGMATA): indirect-draw predicate kernels
+  (indirect count, conditional rendering) recorded inside a render pass run from a side Metal command
+  buffer committed before the rest of the pass, instead of splitting the pass for every draw (PRAGMATA: ~250
+  splits per frame, 40-66 GB/s of attachment traffic). One split per render encoder that has them.
+  `MADEIRA_KK_HOIST_PREDICATES=0` splits per draw again. Runtime files only.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
