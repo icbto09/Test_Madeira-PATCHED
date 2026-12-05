@@ -24365,6 +24365,96 @@ static void ios_wow_window_census( const void *start, const void *end )
         dprintf( 2, "[wow-census]   %p+0x%zx protect=%08x\n", top[i].base, top[i].size, top[i].protect );
 }
 
+/* sb1: what fills the image window when a placement there fails for good.
+ * Stellar Blade on vkd3d-proton + KosmicKrisp (log c4431561, build 181.86): the
+ * top-down scan of 0x100000000..0x73ffff0000 skipped ~650 regions with EEXIST,
+ * D3DCOMPILER_43.dll and nvapi64.dll failed with c0000017 and the RenderThread
+ * died on c06d007e. The same game on madeira-d3d12 never gets there, and nothing
+ * said whose mappings those were: the furniture census only covers 0x70.. and the
+ * wow census only 32-bit windows. Once per session, at the first failure no
+ * relaxation can rescue: the [window] inventory of the failing window (holes,
+ * runs, tags), the Wine views in it by kind, and the mach regions NO Wine view
+ * covers, by user_tag, with the largest of them. env.MADEIRA_VA_FAIL_CENSUS = 0
+ * turns it off. virtual_mutex held (map_view). */
+static void ios_va_fail_census( const void *start, const void *end )
+{
+    static int done;
+    static const char *const kind_name[5] = { "image", "file", "placeholder", "reserve", "anonymous" };
+    unsigned long long kind_bytes[5] = { 0 }, wine_total = 0, host_total = 0;
+    unsigned kind_views[5] = { 0 }, wine_views = 0, host_regions = 0, i, k;
+    struct { int tag; unsigned n; unsigned long long bytes; } tags[16];
+    struct { mach_vm_address_t at; mach_vm_size_t size; int tag, prot; } top[12];
+    unsigned ntag = 0, ntop = 0;
+    mach_vm_address_t addr = (mach_vm_address_t)(ULONG_PTR)start;
+    const mach_vm_address_t hi = (mach_vm_address_t)(ULONG_PTR)end;
+    struct file_view *view;
+    const char *e;
+
+    if (done) return;
+    done = 1;
+    e = getenv( "MADEIRA_VA_FAIL_CENSUS" );
+    if (e && !strcmp( e, "0" )) return;
+
+    ios_window_inventory( "va-fail sb1", (unsigned long long)(ULONG_PTR)start, (unsigned long long)(ULONG_PTR)end );
+
+    WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+    {
+        if ((const char *)view->base + view->size <= (const char *)start || (const char *)view->base >= (const char *)end) continue;
+        k = (view->protect & SEC_IMAGE) ? 0 : (view->protect & SEC_FILE) ? 1
+          : (view->protect & (VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER)) ? 2 : (view->protect & SEC_RESERVE) ? 3 : 4;
+        kind_views[k]++; kind_bytes[k] += view->size; wine_total += view->size; wine_views++;
+    }
+
+    while (addr < hi)
+    {
+        mach_vm_size_t size = 0;
+        vm_region_extended_info_data_t einfo;
+        mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t obj = MACH_PORT_NULL;
+        mach_vm_address_t q = addr;
+        int tag;
+
+        if (mach_vm_region( mach_task_self(), &q, &size, VM_REGION_EXTENDED_INFO,
+                            (vm_region_info_t)&einfo, &cnt, &obj ) != KERN_SUCCESS)
+            break;
+        if (q >= hi) break;
+        if (q + size > hi) size = hi - q;
+        addr = q + size;
+        if (find_view_range( (const void *)(ULONG_PTR)q, (size_t)size )) continue;   /* Wine's own */
+
+        tag = einfo.user_tag;
+        host_regions++; host_total += size;
+        for (i = 0; i < ntag; i++) if (tags[i].tag == tag) break;
+        if (i == ntag && ntag < 16) { tags[ntag].tag = tag; tags[ntag].n = 0; tags[ntag].bytes = 0; ntag++; }
+        if (i < ntag) { tags[i].n++; tags[i].bytes += size; }
+
+        if (ntop < 12) i = ntop++;
+        else
+        {
+            unsigned m = 0;
+            for (i = 1; i < 12; i++) if (top[i].size < top[m].size) m = i;
+            if (size <= top[m].size) continue;
+            i = m;
+        }
+        top[i].at = q; top[i].size = size; top[i].tag = tag; top[i].prot = einfo.protection;
+        if (host_regions > 200000) break;   /* runaway backstop */
+    }
+
+    dprintf( 2, "[va-census] sb1 window %p..%p: wine views %u = %llu MB"
+                " (image %u/%llu, file %u/%llu, placeholder %u/%llu, reserve %u/%llu, anon %u/%llu MB);"
+                " NOT Wine's: %u regions = %llu MB\n",
+             start, end, wine_views, wine_total >> 20,
+             kind_views[0], kind_bytes[0] >> 20, kind_views[1], kind_bytes[1] >> 20,
+             kind_views[2], kind_bytes[2] >> 20, kind_views[3], kind_bytes[3] >> 20,
+             kind_views[4], kind_bytes[4] >> 20, host_regions, host_total >> 20 );
+    for (i = 0; i < ntag; i++)
+        dprintf( 2, "[va-census]   host tag%-4d n=%-6u %llu MB\n", tags[i].tag, tags[i].n, tags[i].bytes >> 20 );
+    for (i = 0; i < ntop; i++)
+        dprintf( 2, "[va-census]   host 0x%llx +0x%llx (%llu MB) tag=%d prot=%x\n",
+                 (unsigned long long)top[i].at, (unsigned long long)top[i].size,
+                 (unsigned long long)(top[i].size >> 20), top[i].tag, top[i].prot );
+}
+
 static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
                           unsigned int alloc_type, unsigned int vprot,
                           ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask )
@@ -24668,6 +24758,8 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
                                                        : "  <-- STATUS_NO_MEMORY (callers see a NULL alloc)") );
                 }
             }
+            if (!ptr && !ceiling_relaxable && !stack_spill_late)
+                ios_va_fail_census( start, end );   /* sb1: whose mappings fill the window, once */
 #ifdef WINE_IOS
             if (!ptr) ios_fex_arena_census( start, end, size, align_mask );
             else ios_fex_arena_headroom( start, end );
