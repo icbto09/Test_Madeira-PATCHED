@@ -9599,6 +9599,89 @@ static void exec_copy_aspect(struct mad_exec *e, const struct mad_cmd *c) {
     MTLBlitCommandEncoder_encodeCommands(e->benc, (const struct wmtcmd_base *)&k2);
 }
 
+
+/* madeira-fork sb-copy: a copy between a block-compressed texture and an
+ * uncompressed one whose texel is the size of a block (BC1/BC4 <-> R32G32_UINT,
+ * BC2/3/5/6H/7 <-> R32G32B32A32_UINT). D3D12 allows it: one uncompressed texel
+ * is one 4x4 block. Unreal's runtime virtual textures do exactly this: pages are
+ * rendered, compressed by a compute shader into an R32G32(B32A32)_UINT texture,
+ * and copied into the BC physical texture. Metal's texture-to-texture blit needs
+ * the same pixel format on both sides, so the plain blit wrote nothing and the
+ * landscape sampled black pages (Stellar Blade, build 181.90).
+ *
+ * Through a staging buffer instead: the source copies out as rows of blocks (or
+ * texels), the destination copies in with the same rows. Extents follow D3D12:
+ * the source box is in source units, the destination covers the same number of
+ * blocks. madeira.cfg d3d12-copy-reinterpret = 0 restores the plain blit.
+ * Returns 1 when it handled the copy. */
+static int exec_copy_reinterpret(struct mad_exec *e, const struct mad_cmd *c) {
+    const struct mad_resource *s = c->u.tt.src, *d = c->u.tt.dst;
+    struct mad_device *dev = e->q->device;
+    UINT sbytes = 0, sblock = 1, dbytes = 0, dblock = 1, smw, smh, smd, dmw, dmh, dmd;
+    UINT bw, bh, sw, sh, dw, dh, depth;
+    UINT64 row, img, need;
+    struct wmtcmd_blit_copy_from_texture_to_buffer k1; struct wmtcmd_blit_copy_from_buffer_to_texture k2;
+    static int on = -1; static LONG said, said_bad;
+    if (on < 0) on = mad_cfg_int_pe("d3d12-copy-reinterpret", 1) ? 1 : 0;
+    if (!on || s->is_depth || d->is_depth || s->tex_pf == d->tex_pf) return 0;
+    mad_format_info(s->desc.Format, &sbytes, &sblock);
+    mad_format_info(d->desc.Format, &dbytes, &dblock);
+    if (sblock == dblock) return 0;                       /* same layout: the plain blit as before */
+    if (!sbytes || sbytes != dbytes || (sblock != 1 && sblock != 4) || (dblock != 1 && dblock != 4)) {
+        if (InterlockedIncrement(&said_bad) <= 8)
+            d3d12_log("[madeira-d3d12] sb-copy: '%s' (format %u, %u B per %ux%u) -> '%s' (format %u, %u B per %ux%u): sizes differ, plain blit\n",
+                      s->name ? s->name : "?", (unsigned)s->desc.Format, sbytes, sblock, sblock,
+                      d->name ? d->name : "?", (unsigned)d->desc.Format, dbytes, dblock, dblock);
+        return 0;
+    }
+    mad_mip_dims(s, c->u.tt.slevel, &smw, &smh, &smd);
+    mad_mip_dims(d, c->u.tt.dlevel, &dmw, &dmh, &dmd);
+    /* the source region, clipped to its level, in source texels */
+    sw = c->u.tt.sx < smw ? smw - c->u.tt.sx : 0; if (c->u.tt.w < sw) sw = c->u.tt.w;
+    sh = c->u.tt.sy < smh ? smh - c->u.tt.sy : 0; if (c->u.tt.h < sh) sh = c->u.tt.h;
+    depth = c->u.tt.d ? c->u.tt.d : 1;
+    /* in blocks (one uncompressed texel = one block) */
+    bw = sblock == 4 ? (sw + 3) / 4 : sw;
+    bh = sblock == 4 ? (sh + 3) / 4 : sh;
+    /* the destination region in destination texels, clipped to its level */
+    dw = dblock == 4 ? bw * 4 : bw; dh = dblock == 4 ? bh * 4 : bh;
+    if (c->u.tt.dx < dmw && dmw - c->u.tt.dx < dw) dw = dmw - c->u.tt.dx;
+    if (c->u.tt.dy < dmh && dmh - c->u.tt.dy < dh) dh = dmh - c->u.tt.dy;
+    if (!bw || !bh || c->u.tt.dx >= dmw || c->u.tt.dy >= dmh) return 1;   /* nothing inside the levels */
+    row = (UINT64)bw * sbytes; img = row * bh; need = img * depth;
+    EnterCriticalSection(&dev->heap_lock);
+    if (dev->ds_scratch_size < need) {
+        struct WMTBufferInfo bi; UINT64 sz = need < (4u << 20) ? (4u << 20) : (need + 0xffff) & ~(UINT64)0xffff;
+        if (dev->ds_scratch) NSObject_release(dev->ds_scratch);   /* an in-flight command buffer keeps its own reference */
+        memset(&bi, 0, sizeof bi); bi.length = sz; bi.options = WMTResourceStorageModePrivate;
+        dev->ds_scratch = MTLDevice_newBuffer(dev->mtl_device, &bi);
+        dev->ds_scratch_size = dev->ds_scratch ? sz : 0;
+    }
+    LeaveCriticalSection(&dev->heap_lock);
+    if (!dev->ds_scratch) { MAD_SKIP(e); return 1; }
+    if (InterlockedIncrement(&said) <= 8 || (said % 4096) == 0)
+        d3d12_log("[madeira-d3d12] sb-copy #%ld: '%s' format %u %ux%u -> '%s' format %u mip %u at %u,%u (%ux%u blocks of %u B) through a staging buffer\n",
+                  (long)said, s->name ? s->name : "?", (unsigned)s->desc.Format, sw, sh,
+                  d->name ? d->name : "?", (unsigned)d->desc.Format, c->u.tt.dlevel, c->u.tt.dx, c->u.tt.dy, bw, bh, sbytes);
+    memset(&k1, 0, sizeof k1);
+    k1.type = WMTBlitCommandCopyFromTextureToBuffer;
+    k1.src = s->texture; k1.slice = c->u.tt.sslice; k1.level = c->u.tt.slevel;
+    k1.origin.x = c->u.tt.sx; k1.origin.y = c->u.tt.sy; k1.origin.z = c->u.tt.sz;
+    k1.size.width = sw; k1.size.height = sh; k1.size.depth = depth;
+    k1.dst = dev->ds_scratch; k1.offset = 0; k1.bytes_per_row = (UINT32)row; k1.bytes_per_image = (UINT32)img;
+    MTLBlitCommandEncoder_encodeCommands(e->benc, (const struct wmtcmd_base *)&k1);
+    exec_end(e);   /* the staging buffer is written, then read: two encoders */
+    if (!exec_begin_blit(e)) { MAD_SKIP(e); return 1; }
+    memset(&k2, 0, sizeof k2);
+    k2.type = WMTBlitCommandCopyFromBufferToTexture;
+    k2.src = dev->ds_scratch; k2.src_offset = 0; k2.bytes_per_row = (UINT32)row; k2.bytes_per_image = (UINT32)img;
+    k2.size.width = dw; k2.size.height = dh; k2.size.depth = depth;
+    k2.dst = d->texture; k2.slice = c->u.tt.dslice; k2.level = c->u.tt.dlevel;
+    k2.origin.x = c->u.tt.dx; k2.origin.y = c->u.tt.dy; k2.origin.z = c->u.tt.dz;
+    MTLBlitCommandEncoder_encodeCommands(e->benc, (const struct wmtcmd_base *)&k2);
+    return 1;
+}
+
 #define MAD_FILLPAT_BYTES (256u << 10)   /* ml1151: one exact UAV-clear pattern buffer */
 /* ml1310: BC uploads on a GPU that cannot sample BC.
  *
@@ -9815,6 +9898,7 @@ static void exec_copy(struct mad_exec *e, const struct mad_cmd *c) {
             exec_copy_aspect(e, c);   /* a depth or stencil plane to or from a colour texture */
             return;
         }
+        if (exec_copy_reinterpret(e, c)) return;   /* madeira-fork sb-copy: BC <-> block-sized uncompressed */
         memset(&k, 0, sizeof k);
         k.type = WMTBlitCommandCopyFromTextureToTexture;
         k.src = c->u.tt.src->texture; k.src_slice = c->u.tt.sslice; k.src_level = c->u.tt.slevel;
