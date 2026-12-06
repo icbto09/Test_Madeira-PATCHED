@@ -1661,6 +1661,23 @@ static void *ios_pool_warmer_thread( void *arg )
                 dprintf(2, "[holes<64G] rev=ml894 free=%llu MB largest=%llu MB gaps>=128K=%u lowest=0x%llx+0x%llx (cycle=%u)\n",
                         hole_total >> 20, hole_max >> 20, hole_count, hole_first_ok, hole_first_ok_size, cycle);
                 { extern void ios_swap_stats_line( void ); ios_swap_stats_line(); }   /* ml1077 */
+                /* sb2: Stellar Blade froze in a level load (build 181.91) with this
+                 * census at 0-20 MB free and a thread retrying a 128 KB host map that
+                 * kept landing in the JIT pool (24,845 [jit-clobber] lines). The
+                 * census says the space is gone, not whose it is: once per session,
+                 * when it first drops under 32 MB, list what fills it (holes, the
+                 * largest runs, totals by tag). env.MADEIRA_HOSTLOW_CENSUS = 0 turns
+                 * it off. */
+                {
+                    static int sb2_done;
+                    if (!sb2_done && hole_total < (32ull << 20))
+                    {
+                        const char *e = getenv( "MADEIRA_HOSTLOW_CENSUS" );
+                        sb2_done = 1;
+                        if (!(e && e[0] == '0'))
+                            ios_window_inventory( "hostlow-full sb2", 0x100000000ull, 0x1000000000ull );
+                    }
+                }
                 /* ml1071: NATIVE HEAP CENSUS. The `pa` band (0x74..0x7c, where libmalloc
                  * puts its regions) held 784 MB dirty at the last jetsam and nothing
                  * says whose it is: LLVM (4,000+ in-process shader compiles), Wine's
