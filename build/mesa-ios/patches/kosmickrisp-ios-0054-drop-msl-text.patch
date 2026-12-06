@@ -1,0 +1,211 @@
+KosmicKrisp: drop a shader's MSL text once nothing needs it
+
+Madeira, 2026-12-05. MIT, like Mesa.
+
+Stellar Blade on vkd3d-proton (build 181.87) was killed by iOS at 8,191 MB
+while [kk-mem] reported 25,405 live shaders holding 2,642 MiB of MSL text,
+with graphics memory itself under 1 GB. Every kk_shader keeps the MSL source
+of its stage, and a vertex shader also a copy of every other stage of its
+pipeline, only so it can be serialized into a pipeline cache. Metal never
+reads it again once the pipeline is built.
+
+Now the text goes:
+ - for a shader read from the disk cache, as soon as its pipeline is built
+   (it is on disk already);
+ - for a newly compiled shader, right after its first serialization into a
+   real blob: the runtime's disk-cache put, or vkGetPipelineCacheData. With
+   no disk cache a new shader keeps its text.
+A shader without its text refuses to serialize, which Mesa's runtime treats
+as "skip this object": vkGetPipelineCacheData leaves it out.
+
+Done in kk_device.c by wrapping the device shader ops (compile, deserialize)
+and the shader ops (serialize), so kk_shader.c/h are untouched and 0049's
+shader-cache key does not change. [kk-mem]'s MSL total goes down by what is
+dropped; "[kk-msl] dropped the MSL text of N shaders so far, X MiB" on the
+first and every 4096th. MADEIRA_KK_DROP_MSL=0 keeps the text as before.
+
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -253,6 +253,173 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Madeira kosmickrisp-ios-0054: drop a shader's MSL text once nothing needs it.
++ *
++ * Every kk_shader keeps the MSL source of its stages (a vertex shader also a copy
++ * of every other stage of its pipeline) only so it can be serialized into a
++ * pipeline cache; Metal never reads it again once the pipeline exists. Stellar
++ * Blade on vkd3d-proton (build 181.87) held 25,405 live shaders with 2,642 MiB of
++ * MSL text when iOS killed it at 8,191 MB.
++ *
++ * So the text goes:
++ *  - for a shader read from the disk cache, as soon as its pipeline is built
++ *    (it is on disk already);
++ *  - for a newly compiled shader, right after its first serialization into a
++ *    real blob: the runtime's disk-cache put, or vkGetPipelineCacheData.
++ * A shader without its text then refuses to serialize, which the runtime treats
++ * as "skip this object" (vkGetPipelineCacheData leaves it out, a disk put does
++ * not happen). With no disk cache, a new shader keeps its text.
++ *
++ * Done here, in a runtime-only file, by wrapping the device and shader ops, so
++ * the shader-source digest (0049) does not change and the shader cache survives.
++ * env.MADEIRA_KK_DROP_MSL = 0 keeps the text as before. */
++#include "util/blob.h"
++#include "util/simple_mtx.h"
++#include "util/u_atomic.h"
++#include "kk_bo.h"
++
++static simple_mtx_t kk_drop_mtx = SIMPLE_MTX_INITIALIZER;
++static struct vk_device_shader_ops kk_drop_dev_ops;
++static struct vk_shader_ops kk_drop_shader_ops;
++static const struct vk_shader_ops *kk_drop_orig_shader_ops;
++static int64_t kk_drop_bytes;
++static int32_t kk_drop_count;
++
++static bool
++kk_drop_msl_on(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("MADEIRA_KK_DROP_MSL");
++      on = !(e && strcmp(e, "0") == 0);
++   }
++   return on;
++}
++
++/* Frees every MSL text the shader holds; returns the bytes freed. The caller
++ * holds kk_drop_mtx, or the shader is not yet visible to anyone else. */
++static int64_t
++kk_drop_msl_text(struct kk_shader *shader)
++{
++   int64_t n = 0;
++   for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
++      if (shader->msl_data[i].code) {
++         n += (int64_t)strlen(shader->msl_data[i].code) + 1;
++         ralloc_free((void *)shader->msl_data[i].code);
++         shader->msl_data[i].code = NULL;
++      }
++   }
++   if (shader->gs_main.code) {
++      n += (int64_t)strlen(shader->gs_main.code) + 1;
++      ralloc_free((void *)shader->gs_main.code);
++      shader->gs_main.code = NULL;
++   }
++   return n;
++}
++
++static void
++kk_drop_note(struct kk_device *dev, int64_t n)
++{
++   if (n <= 0)
++      return;
++   kk_mem_census_shader(dev, 0, -n);
++   int64_t total = p_atomic_add_return(&kk_drop_bytes, n);
++   int32_t count = p_atomic_inc_return(&kk_drop_count);
++   if (count == 1 || (count % 4096) == 0)
++      fprintf(stderr, "[kk-msl] dropped the MSL text of %d shaders so far, %lld MiB "
++              "(off: MADEIRA_KK_DROP_MSL=0)\n", (int)count, (long long)(total >> 20));
++}
++
++static bool
++kk_drop_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
++                  struct blob *blob)
++{
++   struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
++   struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
++   int64_t n = 0;
++   bool ok = false;
++
++   simple_mtx_lock(&kk_drop_mtx);
++   if (shader->msl_data[shader->info.stage].code != NULL) {
++      ok = kk_drop_orig_shader_ops->serialize(vk_dev, vk_shader, blob);
++      /* A NULL blob only measures the size: the data has gone nowhere yet. */
++      if (ok && blob->data != NULL && !blob->out_of_memory)
++         n = kk_drop_msl_text(shader);
++   }
++   simple_mtx_unlock(&kk_drop_mtx);
++
++   kk_drop_note(dev, n);
++   return ok;
++}
++
++/* Points a KosmicKrisp shader at the wrapped ops (copied once from the first). */
++static void
++kk_drop_adopt(struct vk_shader *vk_shader)
++{
++   if (vk_shader == NULL)
++      return;
++   simple_mtx_lock(&kk_drop_mtx);
++   if (kk_drop_orig_shader_ops == NULL && vk_shader->ops->serialize != NULL) {
++      kk_drop_shader_ops = *vk_shader->ops;
++      kk_drop_shader_ops.serialize = kk_drop_serialize;
++      kk_drop_orig_shader_ops = vk_shader->ops;
++   }
++   if (kk_drop_orig_shader_ops != NULL && vk_shader->ops == kk_drop_orig_shader_ops)
++      vk_shader->ops = &kk_drop_shader_ops;
++   simple_mtx_unlock(&kk_drop_mtx);
++}
++
++static VkResult
++kk_drop_compile(struct vk_device *vk_dev, uint32_t shader_count,
++                struct vk_shader_compile_info *infos,
++                const struct vk_graphics_pipeline_state *state,
++                const struct vk_features *enabled_features,
++                const VkAllocationCallbacks *pAllocator,
++                struct vk_shader **shaders_out)
++{
++   VkResult r = kk_device_shader_ops.compile(vk_dev, shader_count, infos, state,
++                                             enabled_features, pAllocator,
++                                             shaders_out);
++   if (r == VK_SUCCESS && vk_dev->physical->disk_cache != NULL) {
++      for (uint32_t i = 0; i < shader_count; i++)
++         kk_drop_adopt(shaders_out[i]);
++   }
++   return r;
++}
++
++static VkResult
++kk_drop_deserialize(struct vk_device *vk_dev, struct blob_reader *blob,
++                    uint32_t binary_version,
++                    const VkAllocationCallbacks *pAllocator,
++                    struct vk_shader **shader_out)
++{
++   VkResult r = kk_device_shader_ops.deserialize(vk_dev, blob, binary_version,
++                                                 pAllocator, shader_out);
++   if (r == VK_SUCCESS && *shader_out != NULL) {
++      struct kk_shader *shader = container_of(*shader_out, struct kk_shader, vk);
++      kk_drop_adopt(*shader_out);
++      /* Not in any cache yet, so nobody else can be serializing it. */
++      kk_drop_note(container_of(vk_dev, struct kk_device, vk),
++                   kk_drop_msl_text(shader));
++   }
++   return r;
++}
++
++static const struct vk_device_shader_ops *
++kk_drop_device_shader_ops(void)
++{
++   if (!kk_drop_msl_on())
++      return &kk_device_shader_ops;
++   simple_mtx_lock(&kk_drop_mtx);
++   if (kk_drop_dev_ops.compile == NULL) {
++      kk_drop_dev_ops = kk_device_shader_ops;
++      kk_drop_dev_ops.compile = kk_drop_compile;
++      kk_drop_dev_ops.deserialize = kk_drop_deserialize;
++   }
++   simple_mtx_unlock(&kk_drop_mtx);
++   return &kk_drop_dev_ops;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+                 const VkDeviceCreateInfo *pCreateInfo,
+@@ -289,7 +456,7 @@
+    if (result != VK_SUCCESS)
+       goto fail_alloc;
+ 
+-   dev->vk.shader_ops = &kk_device_shader_ops;
++   dev->vk.shader_ops = kk_drop_device_shader_ops();   /* Madeira 0054 */
+    dev->mtl_handle = pdev->mtl_dev_handle;
+    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
+    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;

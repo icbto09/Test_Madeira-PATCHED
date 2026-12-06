@@ -139,4 +139,9 @@ licence (MIT).
   buffer committed before the rest of the pass, instead of splitting the pass for every draw (PRAGMATA: ~250
   splits per frame, 40-66 GB/s of attachment traffic). One split per render encoder that has them.
   `MADEIRA_KK_HOIST_PREDICATES=0` splits per draw again. Runtime files only.
+- `kosmickrisp-ios-0054-drop-msl-text.patch` (fork, Stellar Blade): a shader's MSL text, kept only for
+  pipeline-cache serialization, is freed once its pipeline is built from the disk cache, or after a new
+  shader's first real serialization (disk put or vkGetPipelineCacheData); a shader without it is skipped by
+  later serializations (Stellar Blade: 25,405 live shaders held 2,642 MiB of it when iOS killed the game).
+  "[kk-msl]" line. `MADEIRA_KK_DROP_MSL=0` keeps the text. kk_device.c only, so 0049's cache key is unchanged.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
