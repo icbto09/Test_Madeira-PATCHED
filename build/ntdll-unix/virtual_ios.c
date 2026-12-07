@@ -25441,7 +25441,12 @@ static uint64_t ios_swap_cap, ios_swap_bump;
  * decommit inside it punches the file in place (ml1257). key: the size asked for
  * (reservation or commit), the churn filter's unit; born: ns when it was backed
  * (ml1258). img: an image section's (madeira-bcd swap-images, ios_swap_image_map). */
-static struct { char *va; size_t len; uint64_t off; int resv; size_t key; uint64_t born; int img; } ios_swap_ext[16384];
+/* sb3: the extent table was a fixed 16384. Stellar Blade with swap-min-kb = 64
+ * (build 181.92) filled it while 2.3 GB of its 4 GB donor pool sat unused: 57,703
+ * takes refused, and iOS killed it at 8.1 GB in the post-mission load. Sized at
+ * start from env.MADEIRA_SWAP_EXTENTS (16384 by default, 4096-262144). */
+static struct ios_swap_ext_s { char *va; size_t len; uint64_t off; int resv; size_t key; uint64_t born; int img; } *ios_swap_ext;
+static unsigned ios_swap_ext_cap;
 static unsigned ios_swap_n;
 static struct { uint64_t off, len; } ios_swap_free[8192];
 static unsigned ios_swap_nfree;
@@ -25552,6 +25557,16 @@ static void ios_swap_config( void )
     int cfg_mode = 1, cfg_min_mb = 0;
     size_t cfg_min;
     char c;
+    {   /* sb3: the extent table, sized once */
+        size_t want = ios_swap_env_size( "MADEIRA_SWAP_EXTENTS", 16384, 0, 4096, 262144 );
+        if (!ios_swap_ext)
+        {
+            void *t = mmap( NULL, want * sizeof(*ios_swap_ext), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+            if (t != MAP_FAILED) { ios_swap_ext = t; ios_swap_ext_cap = (unsigned)want; }
+            dprintf( 2, "[swap] sb3 extent table: %u entries%s (env.MADEIRA_SWAP_EXTENTS)\n",
+                     ios_swap_ext_cap, t == MAP_FAILED ? " -- mmap FAILED, every take refused" : "" );
+        }
+    }
     ios_swap_cfg( &cfg_mode, &cfg_min_mb );
     cfg_min = cfg_min_mb > 0 ? (size_t)cfg_min_mb << 20 : 0;
     ios_swap_v2 = 0; ios_swap_wide = 0; ios_swap_broad = 0; ios_swap_min = 8u << 20; ios_swap_mode = "classic";
@@ -26438,7 +26453,7 @@ static void ios_swap_record( char *hs, size_t len, uint64_t off, size_t key )
 static size_t ios_swap_donor_pieces( char *hs, size_t len, int unix_prot, size_t key )
 {
     size_t done = 0;
-    while (done < len && ios_swap_n < 16384)
+    while (done < len && ios_swap_n < ios_swap_ext_cap)
     {
         size_t got = 0;
         uint64_t off = ios_donor_take_upto( len - done, &got );
@@ -26464,7 +26479,7 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
     char *he = (char *)(((uintptr_t)base + size) & ~(uintptr_t)host_page_mask);
     size_t len, done; uint64_t off; void *p; int wow, donor_first, x64, file_only;
     if (he <= hs) return IOS_SW_SMALL;
-    if (ios_swap_n >= 16384) { if (ios_swap_v2) ios_swap_refused++; return IOS_SW_REFUSED; }
+    if (ios_swap_n >= ios_swap_ext_cap) { if (ios_swap_v2) ios_swap_refused++; return IOS_SW_REFUSED; }
     len = he - hs;
     ios_swap_map_first = ios_swap_n;
     if (ios_swap_map_mode == 2)   /* a churny size, donor RAM or nothing (no file, so no disk cap) */
@@ -26630,7 +26645,7 @@ static void ios_swap_release_range( void *base, size_t size, int copy_back )
             }
             if (oa == a) { ios_swap_ext[i].va = ob; ios_swap_ext[i].off += olen; ios_swap_ext[i].len -= olen; i++; continue; }
             if (ob == b) { ios_swap_ext[i].len = oa - a; i++; continue; }
-            if (ios_swap_n < 16384)
+            if (ios_swap_n < ios_swap_ext_cap)
             {
                 ios_swap_ext[ios_swap_n] = ios_swap_ext[i];   /* resv, key, born carry over */
                 ios_swap_ext[ios_swap_n].va = ob; ios_swap_ext[ios_swap_n].off = ios_swap_ext[i].off + (ob - a);
@@ -26873,7 +26888,7 @@ static int ios_swap_whole_resv( struct file_view *view, unsigned int vprot )
 static uint64_t ios_swap_image_take( size_t len )
 {
     uint64_t off;
-    if (ios_swap_fd < 0 || !len || (len & host_page_mask) || ios_swap_n >= 16384) return (uint64_t)-1;
+    if (ios_swap_fd < 0 || !len || (len & host_page_mask) || ios_swap_n >= ios_swap_ext_cap) return (uint64_t)-1;
     if (ios_swap_broad && ios_swap_disk_used() >= ios_swap_cap) { ios_swap_disk_refused++; ios_swap_img_refused++; return (uint64_t)-1; }
     off = ios_swap_take( len );
     if (off == (uint64_t)-1) ios_swap_img_refused++;
@@ -26883,7 +26898,7 @@ static int ios_swap_image_map( char *va, size_t len, uint64_t off )
 {
     void *p;
     if (ios_swap_fd < 0) return 0;
-    if (((uintptr_t)va & host_page_mask) || ios_swap_n >= 16384 || ios_swap_overlaps( va, len ))
+    if (((uintptr_t)va & host_page_mask) || ios_swap_n >= ios_swap_ext_cap || ios_swap_overlaps( va, len ))
     {
         ios_swap_give( off, len );
         ios_swap_img_refused++;
