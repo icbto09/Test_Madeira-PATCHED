@@ -1,0 +1,58 @@
+KosmicKrisp: present heartbeat for ntdll's stall sampler
+
+Madeira, 2026-12-11. MIT, like Mesa.
+
+PRAGMATA froze for 0.3-1.4 s about twenty times in ten minutes with the CPU
+and GPU both idle; ntdll's thread sampler only runs every 20 s and never
+caught one. At every present KosmicKrisp now calls madeira_present_heartbeat()
+(build/ntdll-unix/server_ios.c, looked up once with dlsym), and the sampler
+samples every thread when frames stop after steady play. One line at the
+first present says whether the symbol was found. Runtime file only
+(kk_queue.c), so 0049's shader-cache key is unchanged.
+
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 3dba4a1..105375e 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -24,6 +24,7 @@
+ #include "util/u_atomic.h"
+ #include "util/macros.h"
+ 
++#include <dlfcn.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -107,6 +108,25 @@ kk_process_cpu_us(void)
+           (int64_t)ru.ru_stime.tv_sec * 1000000 + ru.ru_stime.tv_usec;
+ }
+ 
++/* Madeira 0055: tell ntdll's stall sampler a frame was presented
++ * (madeira_present_heartbeat in server_ios.c, looked up once with dlsym).
++ * With no such symbol, nothing happens. */
++static void
++madeira_stall_heartbeat(void)
++{
++   static void (*heartbeat)(void);
++   static int looked;
++   if (!looked) {
++      looked = 1;
++      heartbeat = (void (*)(void))dlsym(RTLD_DEFAULT, "madeira_present_heartbeat");
++      fprintf(stderr, "[stall-sample] KosmicKrisp present heartbeat %s\n",
++              heartbeat ? "linked to ntdll's stall sampler"
++                        : "not found (ntdll does not export madeira_present_heartbeat)");
++   }
++   if (heartbeat)
++      heartbeat();
++}
++
+ void
+ madeira_frame_presented(void)
+ {
+@@ -114,6 +134,7 @@ madeira_frame_presented(void)
+    static int64_t window_ns, last_ns, worst_ns, cpu_us;
+    static uint32_t frames;
+ 
++   madeira_stall_heartbeat(); /* Madeira 0055 */
+    if (!kk_frame_log_on())
+       return;
+    const int64_t now = os_time_get_nano();

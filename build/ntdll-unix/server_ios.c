@@ -4327,6 +4327,65 @@ static void ios_stuck_store_main(void)
     }
 }
 
+/* Madeira stall sampler (PRAGMATA, 2026-12-11): the game froze for 0.3-1.4 s
+ * about twenty times in ten minutes with every thread idle, but the periodic
+ * burst (every 20 s) never landed inside one. KosmicKrisp calls
+ * madeira_present_heartbeat() at every present (kk_queue.c, found with dlsym);
+ * the sampler's 100 ms loop below notices when no frame has come for
+ * MADEIRA_STALL_SAMPLE_MS (default 400; 0 = off) after at least two seconds of
+ * steady frames, and samples every thread right then, and once more 600 ms
+ * later if the stall goes on: "[stall-sample] no frame for N ms ..." followed
+ * by the usual [thread-sample] lines. At most 24 stalls a session. */
+static volatile uint64_t ios_present_hb_ns;
+
+__attribute__((visibility("default"))) void madeira_present_heartbeat(void)
+{
+    __atomic_store_n( &ios_present_hb_ns, clock_gettime_nsec_np( CLOCK_UPTIME_RAW ), __ATOMIC_RELEASE );
+}
+
+static void ios_thread_sampler_pass(int burst);
+
+static void ios_stall_check(void)
+{
+    static int thr_ms = -1;
+    static uint64_t last_hb, sampled_hb;
+    static unsigned run, run_before_gap, n_stalls, passes_this_stall;
+    uint64_t hb, now, gap_ms;
+    if (thr_ms < 0)
+    {
+        const char *e = getenv( "MADEIRA_STALL_SAMPLE_MS" );
+        thr_ms = e ? atoi( e ) : 400;
+        if (thr_ms < 0) thr_ms = 0;
+        wine_log_write( "[stall-sample] %s (MADEIRA_STALL_SAMPLE_MS=%d; 0 = off)",
+                        thr_ms ? "on: every thread is sampled when frames stop after steady play" : "off", thr_ms );
+    }
+    if (!thr_ms) return;
+    hb = __atomic_load_n( &ios_present_hb_ns, __ATOMIC_ACQUIRE );
+    if (!hb) return;
+    if (hb != last_hb)
+    {
+        last_hb = hb;
+        run++;
+        return;
+    }
+    if (run) { run_before_gap = run; run = 0; }
+    now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+    gap_ms = now > hb ? (now - hb) / 1000000 : 0;
+    if (run_before_gap < 20 || gap_ms < (uint64_t)thr_ms) return;
+    if (sampled_hb != hb)
+    {
+        if (n_stalls >= 24) return;
+        sampled_hb = hb;
+        passes_this_stall = 0;
+        n_stalls++;
+    }
+    if (passes_this_stall >= 2 || (passes_this_stall == 1 && gap_ms < (uint64_t)thr_ms + 600)) return;
+    wine_log_write( "[stall-sample] no frame for %llu ms after %u steady ticks: sampling every thread (stall %u, pass %u)",
+                    (unsigned long long)gap_ms, run_before_gap, n_stalls, passes_this_stall + 1 );
+    ios_thread_sampler_pass( passes_this_stall );
+    passes_this_stall++;
+}
+
 static void ios_thread_sampler_main(void)
 {
     int gen = 0;
@@ -4343,6 +4402,7 @@ static void ios_thread_sampler_main(void)
         {
             usleep( 100000 );
             if (stuck_check && !ios_lean_diag) ios_stuck_store_check();
+            if (!ios_lean_diag) ios_stall_check();   /* Madeira stall sampler */
         }
         if (!ios_lean_diag) {
         for (b = 0; b < 4; b++) { ios_thread_sampler_pass(b); usleep(250000); }

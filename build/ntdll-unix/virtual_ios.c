@@ -26667,6 +26667,19 @@ static void ios_swap_release_range( void *base, size_t size, int copy_back )
 static int ios_swap_punch_resv( char *lo, size_t len )
 {
     unsigned i;
+    /* Madeira (PRAGMATA, 2026-12-11): this punch runs under virtual_mutex and
+     * took 1352 ms once (a 1.4 s freeze). MADEIRA_SWAP_DECOMMIT_HOLES=0 takes
+     * the caller's release path instead: the range becomes anonymous memory
+     * and the file range is punched by the deferred thread (ml1291), off the
+     * lock. A recommit there is then anonymous, so memory can go up. */
+    static int holes = -1;
+    if (holes < 0)
+    {
+        const char *e = getenv( "MADEIRA_SWAP_DECOMMIT_HOLES" );
+        holes = !(e && e[0] == '0');
+        if (!holes) dprintf( 2, "[swap] decommit holes off (MADEIRA_SWAP_DECOMMIT_HOLES=0): decommits release the range, punched off the lock\n" );
+    }
+    if (!holes) return 0;
     if (ios_swap_fd < 0 || !ios_swap_n) return 0;
     for (i = 0; i < ios_swap_n; i++)
     {

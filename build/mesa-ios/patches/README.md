@@ -145,3 +145,7 @@ licence (MIT).
   later serializations (Stellar Blade: 25,405 live shaders held 2,642 MiB of it when iOS killed the game).
   "[kk-msl]" line. `MADEIRA_KK_DROP_MSL=0` keeps the text. kk_device.c only, so 0049's cache key is unchanged.
 - 0.2.181's own 0010-0033 are not listed here yet; their headers describe them.
+- `kosmickrisp-ios-0055-stall-heartbeat.patch` (fork, PRAGMATA): at every present, calls ntdll's
+  `madeira_present_heartbeat()` (dlsym) so the thread sampler in `build/ntdll-unix/server_ios.c` can sample
+  every thread when frames stop after steady play ("[stall-sample]", `MADEIRA_STALL_SAMPLE_MS`, default 400,
+  0 = off). Runtime file only.
