@@ -149,3 +149,7 @@ licence (MIT).
   `madeira_present_heartbeat()` (dlsym) so the thread sampler in `build/ntdll-unix/server_ios.c` can sample
   every thread when frames stop after steady play ("[stall-sample]", `MADEIRA_STALL_SAMPLE_MS`, default 400,
   0 = off). Runtime file only.
+- `kosmickrisp-ios-0056-math-mode-relaxed.patch` (fork, PRAGMATA): shaders compile with Metal's relaxed math
+  mode instead of fast, so NaN and infinity are preserved (fast mode folds isnan() to false; a NaN then spread
+  through PRAGMATA's TAA as a black cloud). `env.MADEIRA_KK_MATH_MODE = fast | relaxed | safe`. The block is
+  marked MADEIRA-CACHE-NEUTRAL, which `shader-src-id.py` leaves out of the shader-cache key.

@@ -16,6 +16,7 @@ Usage: shader-src-id.py <mesa source dir>  (header on stdout)
 """
 import hashlib
 import os
+import re
 import sys
 
 RUNTIME_ONLY_DIRS = (
@@ -74,6 +75,15 @@ RUNTIME_ONLY = {
 
 SKIP_SUFFIXES = (".orig", ".rej", ".new", ".pyc", "~")
 
+# Lines from one holding MADEIRA-CACHE-NEUTRAL-BEGIN through one holding
+# MADEIRA-CACHE-NEUTRAL-END are left out (kosmickrisp-ios-0056): code inside a
+# hashed file that does not change what the disk cache holds (MSL), such as the
+# options Metal compiles that MSL with. Without the markers a file hashes as
+# before, so adding a marked block keeps the cache.
+NEUTRAL = re.compile(
+    rb"^[^\n]*MADEIRA-CACHE-NEUTRAL-BEGIN.*?MADEIRA-CACHE-NEUTRAL-END[^\n]*\n",
+    re.S | re.M)
+
 
 def main():
     if len(sys.argv) != 2:
@@ -96,6 +106,8 @@ def main():
     for rel in files:
         with open(os.path.join(root, rel), "rb") as f:
             data = f.read()
+        if b"MADEIRA-CACHE-NEUTRAL-BEGIN" in data:
+            data = NEUTRAL.sub(b"", data)
         h.update(rel.encode() + b"\0" + str(len(data)).encode() + b"\0")
         h.update(data)
     digest = h.hexdigest()[:32]

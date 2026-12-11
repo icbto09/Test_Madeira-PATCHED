@@ -1,0 +1,61 @@
+KosmicKrisp: compile shaders with Metal's relaxed math mode, not fast
+
+Madeira, 2026-12-11. MIT, like Mesa.
+
+KosmicKrisp compiles every shader with MTLMathModeFast, which lets Metal
+assume no value is NaN or infinite: isnan() and isinf() fold to false and
+min/max no longer filter NaNs. Games clean NaNs out of their temporal history
+that way. In PRAGMATA's shelter (build 181.93) a black cloud grew from a spot
+until it covered the screen a few seconds after walking in: one NaN pixel
+spreading through TAA. Reflections, depth of field and 0054 were ruled out.
+
+mtl_new_library now turns a fast-mode request into MTLMathModeRelaxed, which
+keeps the fast reassociation but preserves NaN and infinity.
+env.MADEIRA_KK_MATH_MODE = fast (as before) | relaxed (default) | safe (also
+precise sin, cos, pow ...). "[kk-math] Metal math mode ..." at the first
+compile.
+
+The block is marked MADEIRA-CACHE-NEUTRAL, which build/mesa-ios/shader-src-id.py
+leaves out of 0049's shader-cache key: the disk cache holds MSL and these
+options only apply when Metal compiles it, so the cache stays valid. Metal's
+own compiled-shader cache does not match the new options, so the first loads
+take longer once.
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 111af2e..cbcf291 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -561,6 +561,33 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+       opts.languageVersion = (MTLLanguageVersion)msl_version;
+       opts.mathMode = (MTLMathMode)math_mode;
+       opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
++      /* MADEIRA-CACHE-NEUTRAL-BEGIN (kosmickrisp-ios-0056; shader-src-id.py leaves this block out of
++       * the shader-cache key: the disk cache holds MSL, and these options only apply when Metal
++       * compiles it, on a cache hit as on a miss)
++       *
++       * KosmicKrisp compiled every shader with MTLMathModeFast, which lets Metal assume no value is
++       * ever NaN or infinite: isnan()/isinf() fold to false and min/max stop filtering NaNs. Games
++       * clean NaNs out of their temporal history exactly that way, so one NaN pixel (PRAGMATA,
++       * 2026-12-11, the shelter) spread through TAA into a black cloud over the whole screen.
++       * MTLMathModeRelaxed keeps the fast reassociation but preserves NaN and infinity.
++       * env.MADEIRA_KK_MATH_MODE = fast | relaxed (default) | safe; safe also makes sin, cos, pow
++       * and friends precise. The first library compiled logs the mode. */
++      {
++         static int kk_math = -1;
++         if (kk_math < 0) {
++            const char *e = getenv("MADEIRA_KK_MATH_MODE");
++            kk_math = (e && !strcmp(e, "fast")) ? 2 : (e && !strcmp(e, "safe")) ? 0 : 1;
++            fprintf(stderr, "[kk-math] Metal math mode %s (MADEIRA_KK_MATH_MODE=fast|relaxed|safe)\n",
++                    kk_math == 2 ? "fast: NaN and infinity may be assumed away"
++                    : kk_math == 0 ? "safe, precise functions" : "relaxed: NaN and infinity preserved");
++         }
++         if (math_mode == MTL_MATH_MODE_FAST && kk_math != 2) {
++            opts.mathMode = kk_math == 0 ? MTLMathModeSafe : MTLMathModeRelaxed;
++            if (kk_math == 0)
++               opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
++         }
++      }
++      /* MADEIRA-CACHE-NEUTRAL-END */
+ 
+       MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
+       desc.source = ns_src;
